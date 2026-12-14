@@ -71,6 +71,23 @@ AntigravityRegionFix v${TOOL_VERSION}
   node patch-antigravity.js --verify   [--resources-path <dir>]
   node patch-antigravity.js --rollback [--resources-path <dir>]
 
+  [EN]
+  --resources-path <dir>  client resources directory
+                          default %LOCALAPPDATA%\\Programs\\antigravity\\resources
+  --endpoints=ccpa        point only cloud_code_endpoint at localhost (default, verified working)
+  --endpoints=both        point both endpoints at the local proxy
+  --rewrite=v1            strip ineligibleTiers from loadCodeAssist (default)
+  --rewrite=v2            also swap the current tier for free-tier (try if v1 does not work)
+  --rewrite=off           pure pass-through, log only, never modify upstream responses
+  --verify                health check only (no file changes)
+  --rollback              restore app.asar.bak
+  --help                  show this help
+
+  Runtime environment variables (override what --rewrite wrote):
+  AGY_REGIONFIX_REWRITE=v1|v2|off
+  AGY_REGIONFIX_LOG=<file>  proxy log path, default %APPDATA%\\Antigravity\\logs\\regionfix-proxy.log
+
+  [中文]
   --resources-path <dir>  客户端 resources 目录
                           默认 %LOCALAPPDATA%\\Programs\\antigravity\\resources
   --endpoints=ccpa        只把 cloud_code_endpoint 指向本机（默认，实测可用）
