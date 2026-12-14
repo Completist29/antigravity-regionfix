@@ -1,0 +1,10 @@
+# 运行时产物（脚本在客户端 resources 目录生成，正常不会落到仓库里）
+app-src/
+app.asar.new
+app.asar.new.unpacked/
+node_modules/
+*.log
+
+# 系统杂项
+Thumbs.db
+.DS_Store
