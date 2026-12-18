@@ -4,7 +4,7 @@
 
 绕过 Antigravity 客户端的「Sorry, this account is ineligible to use Antigravity / not available in your location」页面。
 
-Windows / Antigravity 2.x 桌面客户端补丁，已实测 **2.36.0** 与 **2.40.0**。
+Windows / Antigravity 2.x 桌面客户端补丁，已实测 **2.36.0**、**2.40.0** 与 **2.41.1**。
 
 > **免责声明**：本项目是基于客户端行为的本地技术研究，不含任何账号、凭据或服务端绕过。它只修正客户端对 `loadCodeAssist` 响应的解析判定，不改变 Google 的额度、订阅或服务端权限。请自行确认所在地区的法律法规与 Google 服务条款，风险自负。脚本不联网上传任何数据。
 
@@ -84,25 +84,30 @@ Antigravity.exe
 
 脚本不注入任何页面/preload 钩子，也不修改认证或用户字段。其余未打包（`unpacked`）条目、以及 asar 内全部业务代码保持原样。未打包条目数随版本变化（2.36.0 为 377 条、2.40.0 为 378 条），脚本重打包后会断言条目数与原版一致，并逐字节验证所有未打包文件未被改动；不一致就中止并保留原 `app.asar`。
 
+本地代理还会对 `GET`/`HEAD` 与只读 RPC 的 `POST`（`loadCodeAssist`、`fetchUserInfo`、`listExperiments`、`fetchAvailableModels`、`retrieveUserQuotaSummary`）在网络传输错误（例如代理/TUN 链路重置 TLS 握手时的 `ECONNRESET`）时重试：最多 3 次尝试、间隔 250 ms。非只读 `POST` 不会重放，HTTP 错误状态码原样透传而不重试。
+
 ---
 
 ## 4. 使用
 
-**要求**：Windows、Node.js ≥ 22.12（`npx` 获取的 `@electron/asar` 4.x 要求）、Antigravity 已安装并可正常登录。
+**要求**：Windows、Node.js ≥ 22.12（`@electron/asar` 4.x 的要求）、Antigravity 已安装并可正常登录。打包依赖已在 `package.json` / `package-lock.json` 中精确锁定，请在脚本目录执行一次 `npm ci` 完成安装；脚本不会在运行期下载依赖。
 
 ```bat
-:: 1. 完全退出 Antigravity（含托盘图标），确认任务管理器里没有 Antigravity.exe / language_server.exe
-:: 2. 在脚本目录执行
+:: 1. 在脚本目录安装锁定版本的打包依赖（仅这一步需要联网）
+npm ci
+
+:: 2. 完全退出 Antigravity（含托盘图标），确认任务管理器里没有 Antigravity.exe / language_server.exe
+:: 3. 在脚本目录执行
 node patch-antigravity.js
 
-:: 3. 启动 Antigravity 并登录 —— 正常情况下直接进入工作区
+:: 4. 启动 Antigravity 并登录 —— 正常情况下直接进入工作区
 ```
 
 脚本会自动定位 `%LOCALAPPDATA%\Programs\antigravity\resources`；装在别处时用 `--resources-path` 指定。
 
 脚本按**自身所在目录**查找配套模块 `regionfix-proxy.js`，所以可以从任意目录用绝对路径调用，例如 `node D:\tools\antigravity-regionfix\patch-antigravity.js`。
 
-已实测版本：**Antigravity 2.36.0 / 2.40.0（Windows x64）**，两条版本路径都完整跑过「打补丁 → 启动 → `get_auth_status valid=true`」。
+已实测版本：**Antigravity 2.36.0 / 2.40.0 / 2.41.1（Windows x64）**。2.36.0 与 2.40.0 完整跑过「打补丁 → 启动 → `get_auth_status valid=true`」；2.41.1 完整跑过「打补丁 → 启动 → language_server 走本地 28888 代理 → 请求返回 200 → 正常登录」。
 
 ### 参数
 
@@ -166,6 +171,8 @@ node patch-antigravity.js --rollback
 ```
 patch-antigravity.js   打补丁 / 体检 / 回滚（需与下面的模块同目录）
 regionfix-proxy.js     运行时代理，会被复制进 app.asar 的 dist/patchProxy.js
+package.json           精确锁定的打包依赖（@electron/asar）
+package-lock.json      含完整性哈希的完整依赖树
 README.md              英文说明（仓库首页）
 README.zh-CN.md        中文说明（本文件）
 LICENSE                MIT 许可证
@@ -182,6 +189,7 @@ LICENSE                MIT 许可证
 - `--endpoints=both` 未做端到端验证，默认不用。
 - 客户端每次自动更新都会覆盖补丁，需要重跑。
 - 代理只改写 `loadCodeAssist` 的 HTTP 200 JSON 响应，不注入页面钩子，不修改认证/用户字段。
+- 本版本仅为手动工具：不安装常驻监视器、计划任务或开机启动项，也不会在后台自动结束 Antigravity 或重打补丁；计划中的 `--watch` / `--auto` 模式不在本次发布范围内，客户端升级后请手动重新运行。
 
 ## 9. 许可证
 
@@ -197,6 +205,7 @@ MIT，见 [LICENSE](LICENSE)。
 | --- | --- | --- |
 | 目标平台 | Windows / macOS / Linux | Windows（其他平台未验证，不声称支持） |
 | Antigravity 2.40.0 | 未适配（asar 多出根级 `icon.ico`，重打包会丢未打包标记） | 已适配并实机验证 |
+| Antigravity 2.41.1 | 未适配 | 已适配并实机验证（打补丁 → 启动 → 本地代理返回 200 → 正常登录） |
 | 重打包自检 | 无 | 断言未打包条目数、端点、注入点必须与原版一致，不一致就中止并保留原 `app.asar` |
 | 备份策略 | 单个 `app.asar.bak` | 绑定客户端版本与 SHA-256 清单；损坏或不匹配的备份会阻止打补丁/回滚 |
 | 体检 | 无 | `--verify` 打印端点、注入状态、策略、备份、补丁状态、进程状态 |

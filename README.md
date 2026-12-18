@@ -4,7 +4,7 @@
 
 Bypass the Antigravity client's **"Sorry, this account is ineligible to use Antigravity / not available in your location"** page.
 
-A patch for the Windows / Antigravity 2.x desktop client. Tested on **2.36.0** and **2.40.0**.
+A patch for the Windows / Antigravity 2.x desktop client. Tested on **2.36.0**, **2.40.0** and **2.41.1**.
 
 > **Disclaimer**: this project is local technical research on client behaviour. It contains no account, credential or server-side bypass. It only corrects how the client interprets the `loadCodeAssist` response; it does not change any Google quota, subscription or server-side permission. You are responsible for checking the laws of your region and Google's Terms of Service. Use at your own risk. The script never uploads any data.
 
@@ -84,26 +84,31 @@ The script makes four minimal changes inside `resources/app.asar`:
 
 The script does not inject any page/preload hook and does not modify authentication or user fields. All other unpacked entries and the entire business code inside the asar stay as they are. The number of unpacked entries changes between versions (377 in 2.36.0, 378 in 2.40.0); after repacking the script asserts that the count matches the original, verifies every unpacked file is byte-for-byte unchanged, and aborts on mismatch, leaving the original `app.asar` in place.
 
+The local proxy also retries transient upstream transport errors (for example `ECONNRESET` when a proxy/TUN route resets the TLS handshake) for `GET`/`HEAD` and read-only RPC `POST`s (`loadCodeAssist`, `fetchUserInfo`, `listExperiments`, `fetchAvailableModels`, `retrieveUserQuotaSummary`), with up to 3 total attempts and a 250 ms delay. Non-read-only `POST`s are never replayed, and HTTP error statuses are passed through rather than retried.
+
 ---
 
 ## 4. Usage
 
-**Requirements**: Windows, Node.js ≥ 22.12 (the `@electron/asar` 4.x package fetched via `npx` requires it), Antigravity installed and able to sign in.
+**Requirements**: Windows, Node.js ≥ 22.12 (required by the pinned `@electron/asar` 4.x package), Antigravity installed and able to sign in. The packing dependency is pinned to an exact version in `package.json` / `package-lock.json`; install it once with `npm ci` in the script directory. The script never downloads dependencies at runtime.
 
 ```bat
-:: 1. Fully quit Antigravity (including the tray icon) and make sure Task Manager has no
+:: 1. Install the pinned packing dependency once (only this step needs network access)
+npm ci
+
+:: 2. Fully quit Antigravity (including the tray icon) and make sure Task Manager has no
 ::    Antigravity.exe / language_server.exe left
-:: 2. Run this from the script directory
+:: 3. Run this from the script directory
 node patch-antigravity.js
 
-:: 3. Start Antigravity and sign in — it should go straight into the workspace
+:: 4. Start Antigravity and sign in — it should go straight into the workspace
 ```
 
 The script locates `%LOCALAPPDATA%\Programs\antigravity\resources` automatically; use `--resources-path` if the client is installed elsewhere.
 
 The script looks for its companion module `regionfix-proxy.js` **next to itself**, so you can call it from any directory with an absolute path, e.g. `node D:\tools\antigravity-regionfix\patch-antigravity.js`.
 
-Tested versions: **Antigravity 2.36.0 / 2.40.0 (Windows x64)**. Both version paths were run end to end: "patch → launch → `get_auth_status valid=true`".
+Tested versions: **Antigravity 2.36.0 / 2.40.0 / 2.41.1 (Windows x64)**. 2.36.0 and 2.40.0 ran end to end as "patch → launch → `get_auth_status valid=true`"; 2.41.1 ran end to end as "patch → launch → language_server uses the local 28888 proxy → requests answered 200 → sign-in works".
 
 ### Options
 
@@ -167,6 +172,8 @@ No. The script only modifies local client files; sign-in, quota and subscription
 ```
 patch-antigravity.js   patch / verify / rollback (must sit next to the module below)
 regionfix-proxy.js     runtime proxy, copied into app.asar as dist/patchProxy.js
+package.json           exact pinned dependency (@electron/asar)
+package-lock.json      locked transitive dependency tree with integrity hashes
 README.md              English documentation (repository home page)
 README.zh-CN.md        Chinese documentation
 LICENSE                MIT license
@@ -183,6 +190,7 @@ The script's runtime output is in Chinese; `--help` prints both an English and a
 - `--endpoints=both` is not verified end to end; it is off by default.
 - Every client auto-update overwrites the patch, so it has to be re-applied.
 - The proxy only rewrites `loadCodeAssist` HTTP 200 JSON responses; it does not inject page hooks or change authentication/user fields.
+- Manual tool only: this release installs no resident watcher, scheduled task or startup entry and never auto-kills Antigravity or re-patches in the background. The planned `--watch` / `--auto` modes are out of scope for this release; rerun the patch manually after a client update.
 
 ## 9. License
 
@@ -198,6 +206,7 @@ Attribution again: the upstream [pppopipupu/AntigravityRegionFix](https://github
 | --- | --- | --- |
 | Target platform | Windows / macOS / Linux | Windows (other platforms untested, not claimed) |
 | Antigravity 2.40.0 | Not adapted (the asar gains a root-level `icon.ico`, repacking loses the unpacked flags) | Adapted and verified on a real machine |
+| Antigravity 2.41.1 | Not adapted | Adapted and verified on a real machine (patch → launch → local proxy answered requests 200 → sign-in works) |
 | Repack self-check | None | Asserts that the unpacked entry count, endpoints and injection points match the original; aborts and keeps the original `app.asar` on mismatch |
 | Backup strategy | A single `app.asar.bak` | Bound to client version and SHA-256 manifest; corrupt or mismatched backups block patch/rollback |
 | Health check | None | `--verify` prints endpoints, injection status, strategy, backups, patch state and process state |

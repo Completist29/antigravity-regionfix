@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-regionfix",
+  "version": "2.2.0",
+  "private": true,
+  "description": "Patch the Antigravity desktop client to bypass the region-ineligible page via a local loadCodeAssist proxy",
+  "license": "MIT",
+  "bin": {
+    "antigravity-regionfix": "patch-antigravity.js"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "@electron/asar": "4.3.4"
+  }
+}

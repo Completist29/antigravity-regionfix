@@ -44,6 +44,15 @@ const HOP_BY_HOP = new Set([
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'
 ]);
+// [做什么] 上游连接级错误重试上限与请求体缓存上限
+// [为什么] 系统代理/TUN 偶发在握手阶段重置连接（ECONNRESET 等），
+//          无响应的只读 RPC 重试即可恢复；超过上限的请求体不再缓存重试
+const MAX_UPSTREAM_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 250;
+const MAX_RETRY_BODY = 1024 * 1024;
+const RETRYABLE_UPSTREAM_ERRORS = new Set([
+    'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH'
+]);
 
 function readBakedConfig() {
     try {
@@ -121,6 +130,15 @@ async function decodeBody(buf, encoding) {
 //           loadCodeAssist 是本项目唯一需要处理的响应
 function isRewriteTargetPath(reqPath) {
     return /(?:^|[/:])loadCodeAssist(?:$|[?/#])/.test(String(reqPath || ''));
+}
+
+// [做什么] 只对无副作用的只读 RPC 或 GET/HEAD 重试
+// [为什么] POST 重试可能让有副作用的请求重复执行；loadCodeAssist/fetch* 等读取接口重试安全
+function isRetryableRequest(method, reqPath) {
+    const m = String(method || '').toUpperCase();
+    if (m === 'GET' || m === 'HEAD') return true;
+    if (m !== 'POST') return false;
+    return /(?:^|[/:])(?:loadCodeAssist|fetchUserInfo|listExperiments|fetchAvailableModels|retrieveUserQuotaSummary)(?:$|[?/#])/.test(String(reqPath || ''));
 }
 
 // [做什么] loadCodeAssist 响应改写变体
@@ -268,6 +286,15 @@ function createProxy(port, targetHost, options = {}) {
         let reqLogged = false;
         let proxyReq = null;
         let replied = false;
+        const maxAttempts = options.retryAttempts !== undefined ? options.retryAttempts : MAX_UPSTREAM_ATTEMPTS;
+        const retryDelayMs = options.retryDelayMs !== undefined ? options.retryDelayMs : RETRY_DELAY_MS;
+        const retryable = maxAttempts > 1 && isRetryableRequest(clientReq.method, reqPath);
+        let attempt = 0;
+        let clientReqEnded = false;
+        let clientReqAborted = false;
+        const reqBodyChunks = [];
+        let reqBodyBytes = 0;
+        let reqBodyOverflow = false;
 
         function writeReqLog(extra) {
             if (reqLogged) return;
@@ -283,14 +310,30 @@ function createProxy(port, targetHost, options = {}) {
 
         clientReq.on('data', (c) => {
             reqBytes += c.length;
+            if (retryable) {
+                if (!reqBodyOverflow && reqBodyBytes + c.length <= MAX_RETRY_BODY) {
+                    reqBodyChunks.push(Buffer.from(c));
+                    reqBodyBytes += c.length;
+                } else {
+                    reqBodyOverflow = true;
+                    reqBodyChunks.length = 0;
+                    reqBodyBytes = 0;
+                }
+            }
             if (logBody && reqPreviewBytes < MAX_LOG_BODY) {
                 const take = c.subarray(0, Math.min(c.length, MAX_LOG_BODY - reqPreviewBytes));
                 reqPreview.push(Buffer.from(take));
                 reqPreviewBytes += take.length;
             }
         });
-        clientReq.on('end', () => writeReqLog());
-        clientReq.on('aborted', () => writeReqLog({ aborted: true }));
+        clientReq.on('end', () => {
+            clientReqEnded = true;
+            writeReqLog();
+        });
+        clientReq.on('aborted', () => {
+            clientReqAborted = true;
+            writeReqLog({ aborted: true });
+        });
         clientReq.on('error', () => { if (proxyReq) proxyReq.destroy(); });
 
         function handleResponse(proxyRes) {
@@ -443,53 +486,83 @@ function createProxy(port, targetHost, options = {}) {
             });
         }
 
-        try {
-            const headers = filterHeaders(clientReq.headers, hostHeader);
-            proxyReq = transport.request({
-                hostname: targetHost,
-                port: targetPort,
-                path: reqPath,
-                method: clientReq.method,
-                headers,
-                servername: targetHost
-            }, handleResponse);
-        } catch (e) {
-            writeReqLog({ error: e.code || e.message });
-            if (!replied) {
-                replied = true;
-                sendJson(clientRes, 502, { error: 'regionfix request setup failed' });
-            }
-            clientReq.resume();
-            return;
-        }
-
-        if (timeoutMs > 0) {
-            proxyReq.setTimeout(timeoutMs, () => {
-                proxyReq.destroy(Object.assign(new Error('upstream timeout'), { code: 'ETIMEDOUT' }));
-            });
-        }
-
-        proxyReq.on('error', (e) => {
-            const dir = e && e.code === 'ETIMEDOUT' ? 'upstream-timeout' : 'upstream-error';
-            logEntry({
-                t: new Date().toISOString(), dir, port, target: targetHost,
-                method: clientReq.method, url: logUrl, errorCode: (e && e.code) || 'ERROR'
-            }, logPath);
-            if (!replied) {
-                replied = true;
-                sendJson(clientRes, e && e.code === 'ETIMEDOUT' ? 504 : 502, { error: 'regionfix upstream error' });
-            } else if (!clientRes.destroyed) {
-                clientRes.destroy();
-            }
-        });
-
         clientRes.on('close', () => {
             if (!replied && proxyReq) {
                 try { proxyReq.destroy(); } catch (_) { /* ignore */ }
             }
         });
 
-        clientReq.pipe(proxyReq);
+        function logUpstreamError(dir, code) {
+            logEntry({
+                t: new Date().toISOString(), dir, port, target: targetHost,
+                method: clientReq.method, url: logUrl, errorCode: code
+            }, logPath);
+        }
+
+        function sendUpstream() {
+            if (replied || clientRes.destroyed || clientRes.writableEnded) return;
+            attempt += 1;
+            let attemptReq;
+            try {
+                const headers = filterHeaders(clientReq.headers, hostHeader);
+                attemptReq = transport.request({
+                    hostname: targetHost,
+                    port: targetPort,
+                    path: reqPath,
+                    method: clientReq.method,
+                    headers,
+                    servername: targetHost
+                }, handleResponse);
+            } catch (e) {
+                writeReqLog({ error: e.code || e.message });
+                if (!replied) {
+                    replied = true;
+                    sendJson(clientRes, 502, { error: 'regionfix request setup failed' });
+                }
+                clientReq.resume();
+                return;
+            }
+            proxyReq = attemptReq;
+
+            if (timeoutMs > 0) {
+                attemptReq.setTimeout(timeoutMs, () => {
+                    attemptReq.destroy(Object.assign(new Error('upstream timeout'), { code: 'ETIMEDOUT' }));
+                });
+            }
+
+            attemptReq.on('error', (e) => {
+                if (proxyReq !== attemptReq) return;
+                const code = (e && e.code) || 'ERROR';
+                const canRetry = attempt < maxAttempts && retryable && clientReqEnded &&
+                    !clientReqAborted && !reqBodyOverflow && !replied &&
+                    !clientRes.destroyed && RETRYABLE_UPSTREAM_ERRORS.has(code);
+                if (canRetry) {
+                    logEntry({
+                        t: new Date().toISOString(), dir: 'upstream-retry', port, target: targetHost,
+                        method: clientReq.method, url: logUrl, attempt, errorCode: code
+                    }, logPath);
+                    proxyReq = null;
+                    setTimeout(sendUpstream, retryDelayMs);
+                    return;
+                }
+                const dir = code === 'ETIMEDOUT' ? 'upstream-timeout' : 'upstream-error';
+                logUpstreamError(dir, code);
+                if (!replied) {
+                    replied = true;
+                    sendJson(clientRes, code === 'ETIMEDOUT' ? 504 : 502, { error: 'regionfix upstream error' });
+                } else if (!clientRes.destroyed) {
+                    clientRes.destroy();
+                }
+            });
+
+            if (attempt === 1) {
+                clientReq.pipe(attemptReq);
+            } else {
+                attemptReq.end(Buffer.concat(reqBodyChunks));
+            }
+        }
+
+        sendUpstream();
     });
 
     return server;

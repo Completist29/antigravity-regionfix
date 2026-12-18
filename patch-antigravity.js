@@ -41,7 +41,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { execSync, spawnSync } = require('child_process');
+const { spawnSync } = require('child_process');
 
 const TOOL_VERSION = '2.2.0';
 const PATCH_MARK = 'AntigravityRegionFix v2';
@@ -150,7 +150,29 @@ function writeTextAtomic(file, text) {
     catch (e) { try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ } throw e; }
 }
 
-function q(s) { return '"' + String(s).replace(/"/g, '\\"') + '"'; }
+// [做什么] 解析脚本目录下按 package.json 精确版本安装的 @electron/asar CLI
+// [为什么] 运行期 npx -y 会自动获取最新代码，既不可复现也绕过了依赖审查；
+//           依赖必须在发布时锁定，由用户执行 npm ci 预先安装
+function resolveAsarCli(baseDir = __dirname) {
+    const pkgPath = path.join(baseDir, 'package.json');
+    assert(fs.existsSync(pkgPath), '缺少 package.json：无法确认固定的 @electron/asar 版本');
+    const pinned = (JSON.parse(fs.readFileSync(pkgPath, 'utf8')).dependencies || {})['@electron/asar'];
+    assert(pinned && /^\d+\.\d+\.\d+$/.test(pinned), 'package.json 未精确锁定 @electron/asar 版本');
+    const libDir = path.join(baseDir, 'node_modules', '@electron', 'asar');
+    const libPkg = path.join(libDir, 'package.json');
+    if (!fs.existsSync(libPkg)) {
+        die('缺少固定依赖 @electron/asar@' + pinned + '：请先在脚本目录执行 npm ci（本脚本不会在运行期联网下载依赖）');
+    }
+    const installed = JSON.parse(fs.readFileSync(libPkg, 'utf8'));
+    assert(installed.version === pinned, '已安装的 @electron/asar ' + installed.version +
+        ' 与 package.json 锁定版本 ' + pinned + ' 不一致，请重新执行 npm ci');
+    const binField = installed.bin;
+    const binRel = typeof binField === 'string' ? binField : (binField && binField.asar);
+    assert(binRel, '@electron/asar 缺少 asar 命令行入口');
+    const cli = path.resolve(libDir, binRel);
+    assert(fs.existsSync(cli), '@electron/asar 命令行入口不存在：' + cli);
+    return cli;
+}
 
 // ---------------------------------------------------------------- 参数
 
@@ -467,12 +489,11 @@ function extractAsar(asarPath, destDir) {
         info('清理上次残留的 app-src …');
         rmrf(destDir);
     }
-    info('解包 app.asar → app-src（这一步会联网下载 @electron/asar）…');
-    try {
-        execSync('npx -y @electron/asar extract ' + q(asarPath) + ' ' + q(destDir), { stdio: 'inherit' });
-    } catch (e) {
-        die('解包失败：' + e.message);
-    }
+    const cli = resolveAsarCli();
+    info('解包 app.asar → app-src（固定依赖 @electron/asar）…');
+    const r = spawnSync(process.execPath, [cli, 'extract', asarPath, destDir], { stdio: 'inherit', windowsHide: true });
+    if (r.error) die('解包失败：' + r.error.message);
+    if (r.status !== 0) die('解包失败：@electron/asar 退出码 ' + r.status);
     assert(fs.existsSync(path.join(destDir, 'dist', 'main.js')), '解包结果缺少 dist/main.js，结构与预期不符');
     ok('解包完成');
 }
@@ -480,18 +501,17 @@ function extractAsar(asarPath, destDir) {
 function packAsar(srcDir, outPath, plan) {
     if (fs.existsSync(outPath)) rmrf(outPath);
     if (fs.existsSync(outPath + '.unpacked')) rmrf(outPath + '.unpacked');
-    let cmd = 'npx -y @electron/asar pack ' + q(srcDir) + ' ' + q(outPath);
-    if (plan.dirPrefix) cmd += ' --unpack-dir ' + q(plan.dirPrefix);
+    const cli = resolveAsarCli();
+    const cliArgs = [cli, 'pack', srcDir, outPath];
+    if (plan.dirPrefix) cliArgs.push('--unpack-dir', plan.dirPrefix);
     // 单个零散文件直接给字面量；多个才用花括号 glob（实测 {icon.ico} 这种单元素花括号匹配不到）
-    if (plan.files.length === 1) cmd += ' --unpack ' + q(plan.files[0]);
-    else if (plan.files.length > 1) cmd += ' --unpack ' + q('{' + plan.files.join(',') + '}');
+    if (plan.files.length === 1) cliArgs.push('--unpack', plan.files[0]);
+    else if (plan.files.length > 1) cliArgs.push('--unpack', '{' + plan.files.join(',') + '}');
     info('重打包 → ' + path.basename(outPath) + '（unpk 目录：' + (plan.dirPrefix || '无') +
         '；unpk 文件：' + (plan.files.join(', ') || '无') + '）…');
-    try {
-        execSync(cmd, { stdio: 'inherit' });
-    } catch (e) {
-        die('重打包失败：' + e.message);
-    }
+    const r = spawnSync(process.execPath, cliArgs, { stdio: 'inherit', windowsHide: true });
+    if (r.error) die('重打包失败：' + r.error.message);
+    if (r.status !== 0) die('重打包失败：@electron/asar 退出码 ' + r.status);
     assert(fs.existsSync(outPath), '@electron/asar pack 未产出文件');
 }
 
@@ -950,6 +970,10 @@ function main() {
     recoverTransaction(res, asarPath);
     if (args.rollback) { rollback(res, asarPath); return; }
 
+    // [做什么] 在触碰安装目录前确认打包依赖已按锁定版本就绪
+    // [为什么] 缺依赖应在改动任何文件（备份/清单）之前失败
+    resolveAsarCli();
+
     console.log('');
     console.log(paint(C.bold, '=== AntigravityRegionFix v' + TOOL_VERSION + ' ==='));
     console.log('');
@@ -1051,5 +1075,5 @@ module.exports = {
     parseArgs, resolveResources, queryProcessState, assertNotRunning, probeWritable,
     parseAsar, sha256File, asarIdentity, ensurePristine, recoverTransaction,
     installAsarTransaction, rollback, main, loadManifest, manifestPath, txnJournalPath,
-    verifyUnpackedUnchanged
+    verifyUnpackedUnchanged, resolveAsarCli
 };
