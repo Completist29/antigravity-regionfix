@@ -446,6 +446,7 @@ function ensurePristine(asarPath, res, manifest) {
         file: 'app.asar.bak', version: bak.version, size: bak.size,
         sha256: bak.sha256, recordedAt: new Date().toISOString()
     };
+    delete manifest.patched;
     try {
         saveManifest(res, manifest);
     } catch (e) {
@@ -709,6 +710,13 @@ function cleanupTxnDir(res, journal) {
     try { fs.unlinkSync(txnJournalPath(res)); } catch (e) { /* ignore */ }
 }
 
+function removeManifestDirIfEmpty(res) {
+    const dir = path.join(res, MANIFEST_DIR);
+    try {
+        if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+    } catch (e) { /* ignore */ }
+}
+
 // [做什么] 恢复未完成事务或清理已提交事务的遗留材料
 // [为什么] 断电/异常退出时不能留下“新 asar + 旧清单”或半套恢复文件
 function recoverTransaction(res, asarPath) {
@@ -733,6 +741,7 @@ function recoverTransaction(res, asarPath) {
             try { if (fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs); } catch (e) { /* ignore */ }
         }
         cleanupTxnDir(res, journal);
+        removeManifestDirIfEmpty(res);
         ok('已清理已完成事务的恢复材料');
         return true;
     }
@@ -752,6 +761,7 @@ function recoverTransaction(res, asarPath) {
         try { if (fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs); } catch (e) { /* ignore */ }
     }
     cleanupTxnDir(res, journal);
+    removeManifestDirIfEmpty(res);
     ok('已从上次未完成事务恢复原 app.asar');
     return true;
 }
@@ -818,6 +828,7 @@ function installAsarTransaction(res, asarPath, stagedAsar, options = {}) {
         if (options.deleteManifest && fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs);
         rmrf(txDirAbs);
         fs.unlinkSync(txnJournalPath(res));
+        removeManifestDirIfEmpty(res);
     } catch (e) {
         if (journal.phase === 'committed') {
             warn('事务已提交，但清理恢复材料失败：' + e.message + '；下次运行会自动清理');
@@ -898,6 +909,7 @@ function rollback(res, asarPath) {
     } finally {
         rmrf(stageDir);
     }
+    removeManifestDirIfEmpty(res);
 }
 
 // ---------------------------------------------------------------- 主流程
