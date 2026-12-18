@@ -15,7 +15,7 @@
  *   --resources-path <dir>   客户端 resources 目录（默认 %LOCALAPPDATA%\Programs\antigravity\resources）
  *   --endpoints=ccpa|both    只重定向 cloud_code_endpoint（默认，实测可用）
  *                            或两个端点都重定向
- *   --rewrite=v1|v2|off      改写策略（默认 v1）：
+ *   --rewrite=v1|v2|off      改写策略（默认 v1，仅作用于 loadCodeAssist 的 HTTP 200 JSON）：
  *                            v1 = 删掉 ineligibleTiers（实测可越过地区限制页）
  *                            v2 = 再把档位换成不需要自备 GCP 项目的 free-tier
  *                            off = 纯直通只记录，不改上游响应
@@ -25,12 +25,13 @@
  *
  * 与 v1 的差异（逐条对应实测缺陷）：
  *   1. 不再改 dist/languageServer.js —— 端点真正定义在 dist/lsDefaults.js，v1 改错了层且静默成功。
- *   2. 备份按版本隔离：备份属于别的版本时另存为 app.asar.<ver>.bak，绝不拿旧版本覆盖新版本。
- *   3. 打补丁先解包到临时目录、重打包到 app.asar.new、校验通过后才原子替换，失败不留半成品。
+ *   2. 备份绑定版本与 SHA-256 清单：同版本不同构建、损坏备份或丢失清单时拒绝继续或回滚。
+ *   3. 打补丁在 .regionfix 隔离暂存区解包/重打包/校验，提交用事务日志保护，失败会恢复原文件。
  *   4. 重打包保留原始 unpk（未打包）标记，并交叉校验条目数，防止 v1 那样 377→0 的静默降级。
  *   5. 注入代码由独立的 regionfix-proxy.js 提供：端口占用只记录不抛异常、流式响应直通、
  *      只改写 loadCodeAssist 一份响应，其余业务 JSON 原样透传（实测：删掉 ineligibleTiers
  *      即可越过地区限制页，客户端随后正常进入工作区）。
+ *   6. 已移除 preload 页面钩子，不再修改页面 fetch 或认证/用户字段，严格限制在代理改写范围内。
  *
  * 环境变量（运行期，覆盖 --rewrite 写入的默认值）：
  *   AGY_REGIONFIX_REWRITE=v1|v2|off   改写策略
@@ -86,6 +87,7 @@ AntigravityRegionFix v${TOOL_VERSION}
   Runtime environment variables (override what --rewrite wrote):
   AGY_REGIONFIX_REWRITE=v1|v2|off
   AGY_REGIONFIX_LOG=<file>  proxy log path, default %APPDATA%\\Antigravity\\logs\\regionfix-proxy.log
+  AGY_REGIONFIX_LOG_BODY=1  also log request/rewrite body previews (off by default)
 
   [中文]
   --resources-path <dir>  客户端 resources 目录
@@ -102,6 +104,7 @@ AntigravityRegionFix v${TOOL_VERSION}
 运行期环境变量（优先级高于 --rewrite 写入的默认值）：
   AGY_REGIONFIX_REWRITE=v1|v2|off
   AGY_REGIONFIX_LOG=<file>  代理日志路径，默认 %APPDATA%\\Antigravity\\logs\\regionfix-proxy.log
+  AGY_REGIONFIX_LOG_BODY=1  额外记录请求/改写正文预览（默认关闭）
 `);
 }
 
@@ -630,6 +633,11 @@ function printState(res, asarPath) {
     const api = (ls.match(/LS_API_SERVER_URL\s*=\s*['"]([^'"]+)['"]/) || [])[1] || '(未知)';
     const ccpa = (ls.match(/LS_CLOUD_CODE_ENDPOINT\s*=\s*['"]([^'"]+)['"]/) || [])[1] || '(未知)';
     const main = readEntry(parsed, 'dist/main.js').toString('utf8');
+    const hasInjection = main.indexOf('require("./patchProxy")') >= 0;
+    const hasProxy = parsed.files.some(f => f.path === 'dist/patchProxy.js');
+    const originalApi = 'https://generativelanguage.googleapis.com';
+    const originalCcpa = 'https://daily-cloudcode-pa.googleapis.com';
+    let healthy = true;
 
     console.log('');
     console.log(paint(C.bold, '=== Antigravity 补丁体检 ==='));
@@ -639,8 +647,8 @@ function printState(res, asarPath) {
     console.log('条目数         : ' + parsed.files.length + '（unpk ' + parsed.files.filter(f => f.unpacked).length + '）');
     console.log('api_server_url : ' + api);
     console.log('cloud_endpoint : ' + ccpa);
-    console.log('main.js 注入   : ' + (main.indexOf('require("./patchProxy")') >= 0 ? paint(C.green, '已注入') : paint(C.gray, '未注入')));
-    console.log('代理模块       : ' + (parsed.files.some(f => f.path === 'dist/patchProxy.js') ? paint(C.green, '存在') : paint(C.gray, '不存在')));
+    console.log('main.js 注入   : ' + (hasInjection ? paint(C.green, '已注入') : paint(C.gray, '未注入')));
+    console.log('代理模块       : ' + (hasProxy ? paint(C.green, '存在') : paint(C.gray, '不存在')));
     let rewriteMode = '(未写入)';
     if (parsed.files.some(f => f.path === 'dist/regionfix-config.json')) {
         try {
@@ -664,18 +672,33 @@ function printState(res, asarPath) {
         if (m.patched) console.log('补丁后 asar    : ' + human(m.patched.size) + '  sha256 ' + String(m.patched.sha256 || '').slice(0, 16) + '…');
     }
     let state = '未知（与清单不匹配）';
-    if (m && m.pristine && normalizeSha(m.pristine.sha256) === parsed.sha256) state = '原版（未打补丁）';
-    else if (m && m.patched && normalizeSha(m.patched.sha256) === parsed.sha256) state = '已打补丁';
+    if (m && m.pristine && normalizeSha(m.pristine.sha256) === parsed.sha256) {
+        state = '原版（未打补丁）';
+    } else if (m && m.patched && normalizeSha(m.patched.sha256) === parsed.sha256) {
+        state = '已打补丁';
+    } else if (!m && !hasInjection && !hasProxy && api === originalApi && ccpa === originalCcpa) {
+        state = '原版（未打补丁）';
+    } else if (!m && hasInjection && hasProxy) {
+        state = '已打补丁（缺少清单，建议重新打补丁）';
+        healthy = false;
+    } else {
+        healthy = false;
+    }
     console.log('补丁状态       : ' + state);
     if (fs.existsSync(txnJournalPath(res))) {
         console.log(paint(C.yellow, '未完成事务     : 存在事务记录，运行 patch/rollback 会自动恢复'));
+        healthy = false;
     }
     const ps = queryProcessState();
     const runningText = ps.state === 'unknown'
         ? paint(C.red, '未知（tasklist 查询失败或输出无法识别）')
         : (ps.state === 'running' ? paint(C.yellow, ps.running.join('、') + ' 正在运行') : '未运行');
     console.log('运行状态       : ' + runningText);
+    if (ps.state === 'unknown') healthy = false;
+    if (!healthy) console.log(paint(C.red, '体检结论       : 异常（状态不完整或无法确认）'));
+    else console.log(paint(C.green, '体检结论       : 通过'));
     console.log('');
+    return healthy ? 0 : 2;
 }
 
 // ---------------------------------------------------------------- 事务
@@ -922,7 +945,7 @@ function main() {
     const res = resolveResources(args.resources);
     const asarPath = path.join(res, 'app.asar');
 
-    if (args.verify) { printState(res, asarPath); return; }
+    if (args.verify) { process.exitCode = printState(res, asarPath); return; }
     assertNotRunning(args.rollback ? '回滚' : '打补丁');
     recoverTransaction(res, asarPath);
     if (args.rollback) { rollback(res, asarPath); return; }
