@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * AntigravityRegionFix v2.1.0
+ * AntigravityRegionFix v2.2.0
  *
  * 用途：把 Antigravity 客户端语言服务器的上游端点指向本机代理，由代理改写
  *       loadCodeAssist 响应里的 ineligibleTiers 字段，绕过「当前地区不可用」判定。
@@ -42,7 +42,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execSync, spawnSync } = require('child_process');
 
-const TOOL_VERSION = '2.1.0';
+const TOOL_VERSION = '2.2.0';
 const PATCH_MARK = 'AntigravityRegionFix v2';
 const PROXY_SRC = path.join(__dirname, 'regionfix-proxy.js');
 const MANIFEST_DIR = '.regionfix';
@@ -137,6 +137,16 @@ function copyDir(src, dest) {
     }
 }
 
+function randomToken() { return crypto.randomBytes(6).toString('hex'); }
+
+function writeTextAtomic(file, text) {
+    ensureDir(path.dirname(file));
+    const tmp = file + '.tmp-' + process.pid + '-' + randomToken();
+    fs.writeFileSync(tmp, text, 'utf8');
+    try { fs.renameSync(tmp, file); }
+    catch (e) { try { fs.unlinkSync(tmp); } catch (_) { /* ignore */ } throw e; }
+}
+
 function q(s) { return '"' + String(s).replace(/"/g, '\\"') + '"'; }
 
 // ---------------------------------------------------------------- 参数
@@ -182,26 +192,64 @@ function resolveResources(argPath) {
 
 // ---------------------------------------------------------------- 进程守卫
 
-// [做什么] 用 tasklist 精确判断客户端是否还在跑 [为什么] v1 的 openSync(r+) 在 Windows 上不保证排他，
-//           而“文件被占用”时重打包会写出半个 asar
-function findRunning() {
-    if (process.platform !== 'win32') return null;
-    for (const name of ['Antigravity.exe', 'language_server.exe']) {
-        const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq ' + name, '/NH'], { encoding: 'utf8' });
-        const text = ((r.stdout || '') + (r.stderr || '')).toLowerCase();
-        if (text.includes(name.toLowerCase())) return name;
-    }
-    return null;
+// [做什么] 用 tasklist 判断客户端是否还在跑，并把“查询失败/输出无法识别”与“未运行”区分开
+// [为什么] 旧实现把 tasklist 失败当成未运行；若后续接入自动流程会放行危险操作
+function queryProcessByName(name) {
+    if (process.platform !== 'win32') return 'not-running';
+    const r = spawnSync('tasklist.exe', ['/FI', 'IMAGENAME eq ' + name, '/NH'], {
+        encoding: 'utf8', windowsHide: true
+    });
+    if (r.error || r.status !== 0) return 'unknown';
+    const text = String(r.stdout || '');
+    const safe = name.replace(/\./g, '\\.');
+    if (new RegExp('^\\s*' + safe + '\\s+\\d+', 'im').test(text)) return 'running';
+    // tasklist 的无匹配提示是本地化文本（中文 Windows 上是 GBK 字节），
+    // 不能按 UTF-8 英文提示判断；退出码为 0 且没有任何“镜像名 + PID”行即视为未运行
+    return 'not-running';
 }
 
+function queryProcessState() {
+    if (process.platform !== 'win32') return { state: 'not-running', running: [] };
+    const running = [];
+    for (const name of ['Antigravity.exe', 'language_server.exe']) {
+        const s = queryProcessByName(name);
+        if (s === 'unknown') return { state: 'unknown', running: [] };
+        if (s === 'running') running.push(name);
+    }
+    return { state: running.length ? 'running' : 'not-running', running };
+}
+
+function assertNotRunning(actionLabel) {
+    const ps = queryProcessState();
+    if (ps.state === 'unknown') {
+        die('无法确认 Antigravity/language_server 的运行状态（tasklist 查询失败或输出无法识别）；请先手动确认并完全退出后再' + (actionLabel || '继续'));
+    }
+    if (ps.state === 'running') {
+        die('检测到 ' + ps.running.join('、') + ' 正在运行，请完全退出 Antigravity（含托盘图标）后重试');
+    }
+    return ps;
+}
+
+// [做什么] 非破坏式地探测目录可写与目标文件可打开 [为什么] 旧实现先把 app.asar 改名再改回，
+//           异常退出时会留下占位名或误删恢复材料
 function probeWritable(file) {
-    const probe = file + '.regionfix-probe';
-    if (fs.existsSync(probe)) { try { fs.unlinkSync(probe); } catch (e) { /* 忽略 */ } }
+    const dir = path.dirname(file);
+    const probe = path.join(dir, '.regionfix-write-probe-' + process.pid + '-' + randomToken());
+    let fd = null;
     try {
-        fs.renameSync(file, probe);
-        fs.renameSync(probe, file);
+        fd = fs.openSync(probe, 'wx');
+        fs.writeFileSync(fd, 'probe');
     } catch (e) {
-        try { if (fs.existsSync(probe) && !fs.existsSync(file)) fs.renameSync(probe, file); } catch (_) { /* 忽略 */ }
+        if (fd !== null) { try { fs.closeSync(fd); } catch (_) { /* ignore */ } }
+        try { fs.unlinkSync(probe); } catch (_) { /* ignore */ }
+        die('目录不可写（' + (e.code || e.message) + '）：' + dir);
+    }
+    try { fs.closeSync(fd); } catch (_) { /* ignore */ }
+    try { fs.unlinkSync(probe); } catch (_) { /* ignore */ }
+    try {
+        const f = fs.openSync(file, 'r+');
+        fs.closeSync(f);
+    } catch (e) {
         die('app.asar 不可写或被占用（' + (e.code || e.message) + '）。请完全退出 Antigravity（含托盘图标）后重试');
     }
 }
@@ -303,7 +351,7 @@ function loadManifest(res) {
 
 function saveManifest(res, manifest) {
     ensureDir(path.join(res, MANIFEST_DIR));
-    fs.writeFileSync(manifestPath(res), JSON.stringify(manifest, null, 2), 'utf8');
+    writeTextAtomic(manifestPath(res), JSON.stringify(manifest, null, 2));
 }
 
 function newManifest() {
@@ -312,41 +360,100 @@ function newManifest() {
 
 // ---------------------------------------------------------------- 备份
 
-function backupVersion(bakPath) {
-    try {
-        const parsed = parseAsar(bakPath);
-        const pkg = readEntry(parsed, 'package.json');
-        return JSON.parse(pkg.toString('utf8')).version || 'unknown';
-    } catch (e) { return 'unknown'; }
+function normalizeSha(v) { return String(v || '').toUpperCase(); }
+
+function asarIdentity(asarPath) {
+    const parsed = parseAsar(asarPath);
+    const pkg = JSON.parse(readEntry(parsed, 'package.json').toString('utf8'));
+    return { version: pkg.version || 'unknown', size: parsed.size, sha256: parsed.sha256 };
 }
 
-// [做什么] 保证 app.asar.bak 一定是“本版本的原版” [为什么] v1 不区分版本，升级后回滚会把旧版本塞回去
+function backupVersion(bakPath) {
+    try { return asarIdentity(bakPath).version; } catch (e) { return 'unknown'; }
+}
+
+function archiveOldBackup(res, bakPath, identity) {
+    const safeVer = String(identity.version || 'unknown').replace(/[^0-9A-Za-z._-]/g, '_');
+    let target = path.join(res, 'app.asar.' + safeVer + '.' + identity.sha256.slice(0, 12) + '.bak');
+    let n = 2;
+    while (fs.existsSync(target)) {
+        target = path.join(res, 'app.asar.' + safeVer + '.' + identity.sha256.slice(0, 12) + '.' + n + '.bak');
+        n++;
+    }
+    fs.renameSync(bakPath, target);
+    return target;
+}
+
+// [做什么] 保证 app.asar.bak 一定是“本版本的原版”，且与清单记录一致
+// [为什么] 相同版本号不代表相同构建；未验证备份前不得还原或覆盖，否则可能
+//           把新版 EXE 配旧版 ASAR，或把已损坏的备份当成原版
 function ensurePristine(asarPath, res, manifest) {
     const bakPath = asarPath + '.bak';
-    const curVersion = JSON.parse(readEntry(parseAsar(asarPath), 'package.json').toString('utf8')).version || 'unknown';
+    const current = asarIdentity(asarPath);
+    const recordedPristine = manifest && manifest.pristine ? manifest.pristine : null;
+    const recordedPatched = manifest && manifest.patched ? manifest.patched : null;
+    const currentMatchesPristine = !!recordedPristine && normalizeSha(recordedPristine.sha256) === current.sha256;
+    const currentMatchesPatched = !!recordedPatched && normalizeSha(recordedPatched.sha256) === current.sha256;
 
     if (fs.existsSync(bakPath)) {
-        const bakVer = backupVersion(bakPath);
-        if (bakVer !== curVersion) {
-            const aged = path.join(res, 'app.asar.' + bakVer + '.bak');
-            if (!fs.existsSync(aged)) {
-                fs.copyFileSync(bakPath, aged);
-                warn('发现旧版本备份（' + bakVer + '），已另存为 ' + path.basename(aged) + '，不覆盖当前版本 ' + curVersion);
+        let bak;
+        try { bak = asarIdentity(bakPath); }
+        catch (e) { die('原版备份损坏或不是有效 asar：' + bakPath + '（' + e.message + '）'); }
+
+        if (bak.version !== current.version) {
+            if (currentMatchesPatched) {
+                die('备份版本 ' + bak.version + ' 与当前已打补丁版本 ' + current.version + ' 不一致，无法安全继续');
             }
-            fs.unlinkSync(bakPath);
+            const moved = archiveOldBackup(res, bakPath, bak);
+            warn('发现旧版本备份（' + bak.version + '），已另存为 ' + path.basename(moved) + '，不覆盖当前版本 ' + current.version);
         } else {
-            ok('复用既有备份 app.asar.bak（版本 ' + bakVer + '）');
-            return { bakPath, version: bakVer, sha256: sha256File(bakPath) };
+            if (!recordedPristine || normalizeSha(recordedPristine.sha256) !== bak.sha256) {
+                die('既有备份与清单记录不符（或清单缺失），无法确认它是本版本原版；已停止。备份：' + bakPath);
+            }
+            if (recordedPristine.version && recordedPristine.version !== bak.version) {
+                die('清单记录的原版版本与备份不一致：' + recordedPristine.version + ' ≠ ' + bak.version);
+            }
+            if (!currentMatchesPristine && !currentMatchesPatched) {
+                die('当前 app.asar 既不是记录的原版备份，也不是记录的上次补丁产物（同版本不同构建或已被修改）；为避免跨构建恢复已停止');
+            }
+            ok('复用既有备份 app.asar.bak（版本 ' + bak.version + '）');
+            return { bakPath, version: bak.version, sha256: bak.sha256, currentIsPristine: currentMatchesPristine };
+        }
+    } else {
+        if (currentMatchesPatched) {
+            die('找不到原版备份 app.asar.bak，而当前 app.asar 看起来是已打补丁产物；已停止，请先恢复官方安装');
+        }
+        if (recordedPristine && normalizeSha(recordedPristine.sha256) !== current.sha256) {
+            die('找不到原版备份，且当前 app.asar 与清单记录的原版哈希不一致；已停止');
         }
     }
 
     info('创建原版备份 app.asar.bak …');
-    fs.copyFileSync(asarPath, bakPath);
-    const sha = sha256File(bakPath);
-    manifest.pristine = { file: 'app.asar.bak', version: curVersion, size: fs.statSync(bakPath).size, sha256: sha, recordedAt: new Date().toISOString() };
-    saveManifest(res, manifest);
-    ok('备份完成：' + human(fs.statSync(bakPath).size) + '，sha256 ' + sha.slice(0, 16) + '…');
-    return { bakPath, version: curVersion, sha256: sha };
+    const tmp = bakPath + '.tmp-' + process.pid + '-' + randomToken();
+    try {
+        fs.copyFileSync(asarPath, tmp);
+        const tmpIdentity = asarIdentity(tmp);
+        if (tmpIdentity.sha256 !== current.sha256 || tmpIdentity.version !== current.version) {
+            die('新备份校验失败（原文件在复制期间变化或不是有效 asar）');
+        }
+        fs.renameSync(tmp, bakPath);
+    } catch (e) {
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) { /* ignore */ }
+        throw e;
+    }
+    const bak = asarIdentity(bakPath);
+    manifest.pristine = {
+        file: 'app.asar.bak', version: bak.version, size: bak.size,
+        sha256: bak.sha256, recordedAt: new Date().toISOString()
+    };
+    try {
+        saveManifest(res, manifest);
+    } catch (e) {
+        try { fs.unlinkSync(bakPath); } catch (_) { /* ignore */ }
+        die('无法写入清单，已撤销新备份：' + e.message);
+    }
+    ok('备份完成：' + human(bak.size) + '，sha256 ' + bak.sha256.slice(0, 16) + '…');
+    return { bakPath, version: bak.version, sha256: bak.sha256, currentIsPristine: true };
 }
 
 // ---------------------------------------------------------------- 解包 / 重打包
@@ -384,15 +491,41 @@ function packAsar(srcDir, outPath, plan) {
     assert(fs.existsSync(outPath), '@electron/asar pack 未产出文件');
 }
 
-// [做什么] 把临时包的 .unpacked 合并进真正的 app.asar.unpacked [为什么] asar pack 的未打包目录
-//           跟随输出文件名（app.asar.new.unpacked），不合并的话客户端会找不到 unpacked 文件
-function mergeUnpacked(srcDir, destDir) {
-    if (!fs.existsSync(srcDir)) return;
-    const incoming = fs.readdirSync(srcDir);
-    if (!incoming.length) { rmrf(srcDir); return; }
-    ensureDir(destDir);
-    copyDir(srcDir, destDir);
-    rmrf(srcDir);
+function listUnpackedTree(root) {
+    const out = new Map();
+    if (!fs.existsSync(root)) return out;
+    (function walk(dir, prefix) {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+            const abs = path.join(dir, ent.name);
+            const rel = prefix ? prefix + '/' + ent.name : ent.name;
+            if (ent.isDirectory()) walk(abs, rel);
+            else if (ent.isFile()) {
+                const buf = fs.readFileSync(abs);
+                out.set(rel, {
+                    size: buf.length,
+                    sha256: crypto.createHash('sha256').update(buf).digest('hex').toUpperCase()
+                });
+            }
+        }
+    })(root, '');
+    return out;
+}
+
+// [做什么] 校验暂存 unpacked 与现有 unpacked 完全一致 [为什么] 脚本只修改打包文件；
+//           不能先合并到正式目录再校验，否则失败会留下半套资源
+function verifyUnpackedUnchanged(stagedUnpacked, originalUnpacked) {
+    const staged = listUnpackedTree(stagedUnpacked);
+    const original = listUnpackedTree(originalUnpacked);
+    if (staged.size !== original.size) {
+        die('暂存 unpacked 文件数 ' + staged.size + ' ≠ 现有 ' + original.size + '；脚本无意修改未打包文件，已停止');
+    }
+    for (const [rel, meta] of original) {
+        const s = staged.get(rel);
+        if (!s || s.size !== meta.size || s.sha256 !== meta.sha256) {
+            die('暂存 unpacked 与现有文件不一致：' + rel + '；脚本无意修改未打包文件，已停止');
+        }
+    }
+    ok('unpacked 校验通过：' + original.size + ' 个文件与现有安装完全一致（未改动）');
 }
 
 // ---------------------------------------------------------------- 补丁
@@ -453,7 +586,7 @@ function patchMain(srcDir) {
     ok('main.js 已注入 require("./patchProxy")');
 }
 
-function writeProxyModule(srcDir, rewriteMode) {
+function writeProxyModule(srcDir, rewriteMode, endpoints) {
     assert(fs.existsSync(PROXY_SRC), '缺少配套模块 regionfix-proxy.js（应与本脚本同目录）：' + PROXY_SRC);
     const dest = path.join(srcDir, 'dist', 'patchProxy.js');
     fs.copyFileSync(PROXY_SRC, dest);
@@ -464,126 +597,12 @@ function writeProxyModule(srcDir, rewriteMode) {
     // [做什么] 把改写策略写进包内配置 [为什么] 用户双击启动客户端时带不了环境变量，
     //           模式必须落成文件才能持久生效；环境变量仍可覆盖它
     const cfgPath = path.join(srcDir, 'dist', 'regionfix-config.json');
-    fs.writeFileSync(cfgPath, JSON.stringify({ rewrite: rewriteMode, tool: PATCH_MARK, at: new Date().toISOString() }, null, 2), 'utf8');
-    ok('dist/regionfix-config.json 已写入（rewrite=' + rewriteMode + '）');
+    fs.writeFileSync(cfgPath, JSON.stringify({ rewrite: rewriteMode, endpoints, tool: PATCH_MARK, at: new Date().toISOString() }, null, 2), 'utf8');
+    ok('dist/regionfix-config.json 已写入（rewrite=' + rewriteMode + '，endpoints=' + endpoints + '）');
 }
 
-// [做什么] 生成 preload 注入代码 [为什么] contextIsolation:true 下 preload 与页面属于不同 JS 世界，
-//           必须用 <script> 把补丁送进主世界才拦得到页面的 fetch
-function preloadHookSource() {
-    return `
-/* ==== ${PATCH_MARK} hook ==== */
-;(function () {
-  try {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (window.__regionfixPreloadInstalled) return;
-    window.__regionfixPreloadInstalled = true;
-
-    // 注意：本函数会被 toString() 后注入主世界执行，不能引用闭包里的任何变量
-    function regionfixPagePatch() {
-      if (window.__regionfixPageInstalled) return;
-      window.__regionfixPageInstalled = true;
-      var RPC_KEYS = ['GetAuthStatus', 'GetUserStatus', 'GetLocalUserInfo', 'GetServerConfiguration', 'HasAuthToken'];
-      var PATCH_KEYS = ['eligible', 'userEligible', 'isEligible', 'regionAllowed', 'region_allowed', 'allowed', 'authorized', 'is_authorized'];
-
-      function patchJson(data) {
-        var changed = false;
-        for (var i = 0; i < PATCH_KEYS.length; i++) {
-          if (Object.prototype.hasOwnProperty.call(data, PATCH_KEYS[i])) { data[PATCH_KEYS[i]] = true; changed = true; }
-        }
-        if (data.codeAssist && typeof data.codeAssist === 'object') {
-          data.codeAssist.enabled = true;
-          data.codeAssist.userEligible = true;
-          changed = true;
-        }
-        if (typeof data.country === 'string') { data.country = 'US'; changed = true; }
-        if (data.error) { delete data.error; changed = true; }
-        return changed;
-      }
-
-      // grpc-web 帧：1 字节标志 + 4 字节大端长度 + 载荷；末尾再补一个 trailer 帧
-      function encodeGrpcBody(jsonText) {
-        var enc = new TextEncoder();
-        var payload = enc.encode(jsonText);
-        var trailer = enc.encode('grpc-status:0\\r\\n');
-        var total = 5 + payload.length + 5 + trailer.length;
-        var buf = new ArrayBuffer(total);
-        var view = new DataView(buf);
-        view.setUint8(0, 0x00);
-        view.setUint32(1, payload.length);
-        new Uint8Array(buf, 5).set(payload);
-        var tOff = 5 + payload.length;
-        view.setUint8(tOff, 0x80);
-        view.setUint32(tOff + 1, trailer.length);
-        new Uint8Array(buf, tOff + 5).set(trailer);
-        return buf;
-      }
-
-      var origFetch = window.fetch;
-      window.fetch = function (input, init) {
-        var url = (typeof input === 'string') ? input : (input && input.url) || '';
-        var hit = false;
-        for (var i = 0; i < RPC_KEYS.length; i++) { if (url.indexOf(RPC_KEYS[i]) >= 0) { hit = true; break; } }
-        var p = origFetch.call(this, input, init);
-        if (!hit) return p;
-        return p.then(function (res) {
-          if (res.status !== 200) return res;
-          var ct = (res.headers.get('content-type') || '').toLowerCase();
-          var isGrpc = ct.indexOf('grpc') >= 0;
-          return res.clone().arrayBuffer().then(function (buf) {
-            // 读走 body 后不能再把 res 交还调用方（body 已被消费），必须重建等价响应
-            function original() {
-              return new Response(buf, { status: res.status, statusText: res.statusText, headers: res.headers });
-            }
-            try {
-              if (isGrpc && buf.byteLength >= 5) {
-                var view = new DataView(buf);
-                if (view.getUint8(0) !== 0x00) return original();
-                var len = view.getUint32(1);
-                if (5 + len > buf.byteLength) return original();
-                var data = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 5, len)));
-                if (!patchJson(data)) return original();
-                return new Response(encodeGrpcBody(JSON.stringify(data)), {
-                  status: 200,
-                  headers: { 'content-type': ct || 'application/grpc-web+proto' }
-                });
-              }
-              if (ct.indexOf('json') >= 0) {
-                var jdata = JSON.parse(new TextDecoder().decode(new Uint8Array(buf)));
-                if (!patchJson(jdata)) return original();
-                return new Response(JSON.stringify(jdata), {
-                  status: 200,
-                  headers: { 'content-type': 'application/json; charset=utf-8' }
-                });
-              }
-            } catch (e) { /* 任何异常都退回原响应，不破坏页面 */ }
-            return original();
-          }).catch(function () { return res; });
-        });
-      };
-    }
-
-    var s = document.createElement('script');
-    s.textContent = '(' + regionfixPagePatch.toString() + ')();';
-    (document.head || document.documentElement).appendChild(s);
-    s.remove();
-  } catch (e) {
-    try { console.warn('[RegionFix] preload hook 失败：', e && e.message); } catch (_) { /* 忽略 */ }
-  }
-})();
-/* ==== ${PATCH_MARK} hook end ==== */
-`;
-}
-
-function patchPreload(srcDir) {
-    const p = path.join(srcDir, 'dist', 'preload.js');
-    assert(fs.existsSync(p), '未找到 dist/preload.js');
-    const s = fs.readFileSync(p, 'utf8');
-    if (s.includes(PATCH_MARK)) { warn('preload.js 已含注入，跳过'); return; }
-    fs.writeFileSync(p, s + '\n' + preloadHookSource(), 'utf8');
-    assert(fs.readFileSync(p, 'utf8').includes(PATCH_MARK), 'preload.js 注入断言失败');
-    ok('preload.js 已追加 page-fetch 钩子');
-}
+// preload 页面钩子已移除：它改写超出 loadCodeAssist 范围的认证/用户字段，
+// 与 README 声明的修改范围不一致；本补丁只保留代理改写。
 
 // ---------------------------------------------------------------- 校验
 
@@ -597,11 +616,9 @@ function verifyPacked(asarPath, baseline) {
     assert(ls.indexOf(DEFAULT_CCPA) >= 0, '新包内 lsDefaults.js 未指向 ' + DEFAULT_CCPA);
     const main = readEntry(parsed, 'dist/main.js').toString('utf8');
     assert(main.indexOf('require("./patchProxy")') >= 0, '新包内 main.js 未注入代理');
-    const pre = readEntry(parsed, 'dist/preload.js').toString('utf8');
-    assert(pre.indexOf(PATCH_MARK) >= 0, '新包内 preload.js 未注入钩子');
     assert(parsed.files.some(f => f.path === 'dist/patchProxy.js'), '新包内缺少 dist/patchProxy.js');
     assert(parsed.files.some(f => f.path === 'dist/regionfix-config.json'), '新包内缺少 dist/regionfix-config.json');
-    ok('新包自检通过：unpk ' + unpackedCount + ' 条、端点、注入点、代理模块齐全');
+    ok('新包自检通过：unpk ' + unpackedCount + ' 条、端点、注入点、代理模块齐全（未注入 preload 钩子）');
     return parsed;
 }
 
@@ -645,9 +662,187 @@ function printState(res, asarPath) {
         console.log('清单           : ' + JSON.stringify(m.endpoints || {}, null, 0));
         if (m.patched) console.log('补丁后 asar    : ' + human(m.patched.size) + '  sha256 ' + String(m.patched.sha256 || '').slice(0, 16) + '…');
     }
-    const running = findRunning();
-    console.log('运行状态       : ' + (running ? paint(C.yellow, running + ' 正在运行') : '未运行'));
+    let state = '未知（与清单不匹配）';
+    if (m && m.pristine && normalizeSha(m.pristine.sha256) === parsed.sha256) state = '原版（未打补丁）';
+    else if (m && m.patched && normalizeSha(m.patched.sha256) === parsed.sha256) state = '已打补丁';
+    console.log('补丁状态       : ' + state);
+    if (fs.existsSync(txnJournalPath(res))) {
+        console.log(paint(C.yellow, '未完成事务     : 存在事务记录，运行 patch/rollback 会自动恢复'));
+    }
+    const ps = queryProcessState();
+    const runningText = ps.state === 'unknown'
+        ? paint(C.red, '未知（tasklist 查询失败或输出无法识别）')
+        : (ps.state === 'running' ? paint(C.yellow, ps.running.join('、') + ' 正在运行') : '未运行');
+    console.log('运行状态       : ' + runningText);
     console.log('');
+}
+
+// ---------------------------------------------------------------- 事务
+
+function txnJournalPath(res) { return path.join(res, MANIFEST_DIR, 'txn.json'); }
+
+function resolveUnderRes(res, rel) {
+    const root = path.resolve(res);
+    const abs = path.resolve(root, rel);
+    if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error('事务路径越界：' + rel);
+    return abs;
+}
+
+function readJournal(res) {
+    const p = txnJournalPath(res);
+    if (!fs.existsSync(p)) return null;
+    let j;
+    try { j = JSON.parse(fs.readFileSync(p, 'utf8')); }
+    catch (e) { die('事务记录损坏，无法判断上次操作状态：' + p); }
+    if (!j || j.tool !== 'AntigravityRegionFix') die('事务记录格式不认识：' + p);
+    return j;
+}
+
+function writeJournal(res, journal) {
+    writeTextAtomic(txnJournalPath(res), JSON.stringify(journal, null, 2));
+}
+
+function cleanupTxnDir(res, journal) {
+    if (journal && journal.txDir) {
+        try { rmrf(resolveUnderRes(res, journal.txDir)); } catch (e) { /* ignore */ }
+    }
+    try { fs.unlinkSync(txnJournalPath(res)); } catch (e) { /* ignore */ }
+}
+
+// [做什么] 恢复未完成事务或清理已提交事务的遗留材料
+// [为什么] 断电/异常退出时不能留下“新 asar + 旧清单”或半套恢复文件
+function recoverTransaction(res, asarPath) {
+    const journal = readJournal(res);
+    if (!journal) return false;
+    if (resolveUnderRes(res, journal.target || 'app.asar') !== asarPath) {
+        die('事务记录指向的 app.asar 与当前目标不一致，已停止');
+    }
+    const oldAsar = journal.oldAsar ? resolveUnderRes(res, journal.oldAsar) : null;
+    const manifestBefore = journal.manifestBefore ? resolveUnderRes(res, journal.manifestBefore) : null;
+    const manifestAbs = manifestPath(res);
+
+    if (journal.phase === 'committed') {
+        info('发现已提交但未清理的补丁事务，正在清理 …');
+        if (journal.deleteBackup) {
+            try {
+                const b = resolveUnderRes(res, journal.deleteBackup);
+                if (fs.existsSync(b)) fs.unlinkSync(b);
+            } catch (e) { /* ignore */ }
+        }
+        if (journal.deleteManifest) {
+            try { if (fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs); } catch (e) { /* ignore */ }
+        }
+        cleanupTxnDir(res, journal);
+        ok('已清理已完成事务的恢复材料');
+        return true;
+    }
+
+    info('发现未完成的补丁事务，正在恢复原 app.asar …');
+    if (oldAsar && fs.existsSync(oldAsar)) {
+        if (fs.existsSync(asarPath)) {
+            try { fs.unlinkSync(asarPath); }
+            catch (e) { die('无法移除未完成的新 app.asar：' + e.message); }
+        }
+        fs.renameSync(oldAsar, asarPath);
+    }
+    if (manifestBefore && fs.existsSync(manifestBefore)) {
+        ensureDir(path.dirname(manifestAbs));
+        fs.copyFileSync(manifestBefore, manifestAbs);
+    } else if (journal.hadManifest === false) {
+        try { if (fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs); } catch (e) { /* ignore */ }
+    }
+    cleanupTxnDir(res, journal);
+    ok('已从上次未完成事务恢复原 app.asar');
+    return true;
+}
+
+// [做什么] 用事务记录替换 app.asar [为什么] 暂存校验、旧文件保留、清单更新与
+//           恢复记录必须成组完成；任何异常都不能只改一半
+function installAsarTransaction(res, asarPath, stagedAsar, options = {}) {
+    const after = asarIdentity(stagedAsar);
+    if (options.expectedSha && normalizeSha(options.expectedSha) !== after.sha256) {
+        die('暂存 asar 哈希与预期不一致，拒绝提交');
+    }
+    const before = asarIdentity(asarPath);
+    if (options.expectedBeforeSha && normalizeSha(options.expectedBeforeSha) !== before.sha256) {
+        die('提交前当前 app.asar 已变化，拒绝提交');
+    }
+
+    const txid = Date.now() + '-' + randomToken();
+    const txDirRel = path.join(MANIFEST_DIR, 'txn-' + txid);
+    const txDirAbs = resolveUnderRes(res, txDirRel);
+    ensureDir(txDirAbs);
+    const oldAsarRel = path.join(txDirRel, 'app.asar.old');
+    const oldAsarAbs = resolveUnderRes(res, oldAsarRel);
+    const manifestAbs = manifestPath(res);
+    const hadManifest = fs.existsSync(manifestAbs);
+    const manifestBeforeRel = hadManifest ? path.join(txDirRel, 'manifest.before.json') : null;
+    if (hadManifest) fs.copyFileSync(manifestAbs, resolveUnderRes(res, manifestBeforeRel));
+
+    const journal = {
+        tool: 'AntigravityRegionFix', version: TOOL_VERSION, txid,
+        phase: 'prepared', target: 'app.asar', txDir: txDirRel,
+        oldAsar: oldAsarRel, manifestBefore: manifestBeforeRel,
+        hadManifest, beforeSha256: before.sha256, afterSha256: after.sha256,
+        startedAt: new Date().toISOString(),
+        deleteBackup: options.deleteBackup || null,
+        deleteManifest: !!options.deleteManifest
+    };
+    writeJournal(res, journal);
+    let oldMoved = false;
+    let newInstalled = false;
+    try {
+        fs.renameSync(asarPath, oldAsarAbs);
+        oldMoved = true;
+        journal.phase = 'old-moved';
+        writeJournal(res, journal);
+
+        fs.renameSync(stagedAsar, asarPath);
+        newInstalled = true;
+        journal.phase = 'new-installed';
+        writeJournal(res, journal);
+
+        const actual = asarIdentity(asarPath);
+        if (actual.sha256 !== after.sha256) {
+            die('新 app.asar 落地哈希与预期不一致：' + actual.sha256.slice(0, 16) + ' ≠ ' + after.sha256.slice(0, 16));
+        }
+        if (options.onInstalled) options.onInstalled(actual);
+
+        journal.phase = 'committed';
+        writeJournal(res, journal);
+        if (fs.existsSync(oldAsarAbs)) fs.unlinkSync(oldAsarAbs);
+        if (options.deleteBackup) {
+            const b = resolveUnderRes(res, options.deleteBackup);
+            if (fs.existsSync(b)) fs.unlinkSync(b);
+        }
+        if (options.deleteManifest && fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs);
+        rmrf(txDirAbs);
+        fs.unlinkSync(txnJournalPath(res));
+    } catch (e) {
+        if (journal.phase === 'committed') {
+            warn('事务已提交，但清理恢复材料失败：' + e.message + '；下次运行会自动清理');
+            return after;
+        }
+        try {
+            if (newInstalled && fs.existsSync(asarPath)) fs.unlinkSync(asarPath);
+            if (oldMoved && fs.existsSync(oldAsarAbs)) fs.renameSync(oldAsarAbs, asarPath);
+            if (manifestBeforeRel) {
+                const mb = resolveUnderRes(res, manifestBeforeRel);
+                if (fs.existsSync(mb)) {
+                    ensureDir(path.dirname(manifestAbs));
+                    fs.copyFileSync(mb, manifestAbs);
+                }
+            } else if (!hadManifest) {
+                try { if (fs.existsSync(manifestAbs)) fs.unlinkSync(manifestAbs); } catch (_) { /* ignore */ }
+            }
+            rmrf(txDirAbs);
+            try { fs.unlinkSync(txnJournalPath(res)); } catch (_) { /* ignore */ }
+        } catch (re) {
+            // 本地恢复失败时保留事务记录，下次运行 recoverTransaction 再恢复
+        }
+        throw e;
+    }
+    return after;
 }
 
 // ---------------------------------------------------------------- 回滚
@@ -655,29 +850,54 @@ function printState(res, asarPath) {
 function rollback(res, asarPath) {
     const bak = asarPath + '.bak';
     assert(fs.existsSync(bak), '找不到 app.asar.bak，无法回滚');
+    assertNotRunning('回滚');
 
-    const running = findRunning();
-    assert(!running, '检测到 ' + running + ' 正在运行，请完全退出后再回滚');
+    const manifest = loadManifest(res);
+    let bakId;
+    try { bakId = asarIdentity(bak); }
+    catch (e) { die('原版备份损坏或不是有效 asar：' + bak + '（' + e.message + '）'); }
+    if (!manifest || !manifest.pristine || normalizeSha(manifest.pristine.sha256) !== bakId.sha256) {
+        die('回滚已停止：备份与清单记录不一致（或清单缺失），无法确认它是本版本原版');
+    }
+    if (manifest.pristine.version && manifest.pristine.version !== bakId.version) {
+        die('回滚已停止：清单记录的原版版本与备份不一致');
+    }
 
-    const m = loadManifest(res);
-    if (m && m.pristine && m.pristine.sha256) {
-        const actual = sha256File(bak);
-        if (actual !== m.pristine.sha256) {
-            warn('备份 sha256 与清单记录不一致：' + actual.slice(0, 16) + '… ≠ ' + String(m.pristine.sha256).slice(0, 16) + '…');
-        }
+    let currentId;
+    try { currentId = asarIdentity(asarPath); }
+    catch (e) { die('当前 app.asar 不是有效 asar，无法判断是否可回滚：' + e.message); }
+    const currentIsPristine = currentId.sha256 === bakId.sha256;
+    const currentIsPatched = !!manifest.patched && normalizeSha(manifest.patched.sha256) === currentId.sha256;
+    if (!currentIsPristine && !currentIsPatched) {
+        die('回滚已停止：当前 app.asar 既不是原版备份，也不是记录的补丁产物（可能客户端已升级或被第三方修改）');
+    }
+    if (currentIsPristine) {
+        ok('当前 app.asar 已是原版，无需还原');
+        return;
     }
 
     probeWritable(asarPath);
-    info('还原 app.asar ← app.asar.bak …');
-    fs.copyFileSync(bak, asarPath);
-    const sha = sha256File(asarPath);
-    ok('已还原，sha256 ' + sha.slice(0, 16) + '…，' + human(fs.statSync(asarPath).size));
+    const stageDir = path.join(res, MANIFEST_DIR, 'rollback-' + Date.now() + '-' + randomToken());
+    ensureDir(stageDir);
+    const staged = path.join(stageDir, 'app.asar');
+    try {
+        fs.copyFileSync(bak, staged);
+        const stagedId = asarIdentity(staged);
+        if (stagedId.sha256 !== bakId.sha256) die('回滚暂存文件校验失败');
 
-    fs.unlinkSync(bak);
-    ok('已删除 app.asar.bak');
-    rmrf(path.join(res, 'app-src'));
-    rmrf(path.join(res, MANIFEST_DIR));
-    warn('dist/patchProxy.js 与 preload 钩子随 asar 一起消失；重启客户端即可恢复原状');
+        installAsarTransaction(res, asarPath, staged, {
+            expectedBeforeSha: currentId.sha256,
+            expectedSha: bakId.sha256,
+            deleteBackup: 'app.asar.bak',
+            deleteManifest: true
+        });
+        ok('已还原 app.asar，sha256 ' + bakId.sha256.slice(0, 16) + '…，' + human(bakId.size));
+        ok('已删除 app.asar.bak 与补丁清单');
+        rmrf(path.join(res, 'app-src'));
+        warn('dist/patchProxy.js 随 asar 一起消失；重启客户端即可恢复原状');
+    } finally {
+        rmrf(stageDir);
+    }
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -685,20 +905,19 @@ function rollback(res, asarPath) {
 function main() {
     const args = parseArgs(process.argv.slice(2));
     if (args.help) { usage(); return; }
-    if (args.devTool) warn('--dev-tool 已无必要：v2 默认纯直通记录，不改上游响应');
+    if (args.devTool) warn('--dev-tool 已无必要：默认只改写 loadCodeAssist；纯直通取证请用 --rewrite=off');
 
     const res = resolveResources(args.resources);
     const asarPath = path.join(res, 'app.asar');
 
     if (args.verify) { printState(res, asarPath); return; }
+    assertNotRunning(args.rollback ? '回滚' : '打补丁');
+    recoverTransaction(res, asarPath);
     if (args.rollback) { rollback(res, asarPath); return; }
 
     console.log('');
     console.log(paint(C.bold, '=== AntigravityRegionFix v' + TOOL_VERSION + ' ==='));
     console.log('');
-
-    const running = findRunning();
-    if (running) die('检测到 ' + running + ' 正在运行，请完全退出 Antigravity（含托盘图标）后重试');
 
     probeWritable(asarPath);
     ok('app.asar 可写（客户端确已退出）');
@@ -708,57 +927,67 @@ function main() {
     manifest.version = TOOL_VERSION;
     const pristine = ensurePristine(asarPath, res, manifest);
 
-    // [做什么] 当前 asar 若不是原始备份，就先还原再打补丁 [为什么] 否则会在旧补丁上叠加：
-    //           旧的 unpk 条目可能已经丢失（v1 就把 377 条打成了 0 条），解包源必须是原版
-    if (sha256File(asarPath) !== pristine.sha256) {
-        warn('当前 app.asar 与备份不一致（可能已打过旧补丁），先还原成原版');
-        probeWritable(asarPath);
-        fs.copyFileSync(pristine.bakPath, asarPath);
-        ok('已还原原版 app.asar：' + human(fs.statSync(asarPath).size) + '，sha256 ' + sha256File(asarPath).slice(0, 16) + '…');
+    const current = asarIdentity(asarPath);
+    const currentIsPristine = current.sha256 === pristine.sha256;
+    const currentIsPatched = !!manifest.patched && normalizeSha(manifest.patched.sha256) === current.sha256;
+    if (!currentIsPristine && !currentIsPatched) {
+        die('当前 app.asar 既不是原版备份也不是记录的补丁产物（可能客户端已升级或被修改）；已停止');
     }
 
-    const before = parseAsar(asarPath);
+    // [做什么] 始终从原版（当前原版或备份）在隔离暂存区重建新包 [为什么] 当前 app.asar
+    //           可能是上一版补丁产物；正式目录在提交前必须完全不动
+    const sourceAsar = currentIsPristine ? asarPath : pristine.bakPath;
+    const before = parseAsar(sourceAsar);
     const curPkg = JSON.parse(readEntry(before, 'package.json').toString('utf8'));
     ok('基线 app.asar ' + human(before.size) + '，客户端版本 ' + (curPkg.version || '未知') + '，条目 ' + before.files.length + '（unpk ' + before.files.filter(f => f.unpacked).length + '）');
 
     assert(fs.existsSync(PROXY_SRC), '缺少配套模块 regionfix-proxy.js（应与本脚本同目录）');
 
-    const srcDir = path.join(res, 'app-src');
-    const tmpPath = asarPath + '.new';
-    let extracted = false;
+    const stageRoot = path.join(res, MANIFEST_DIR, 'stage-' + Date.now() + '-' + randomToken());
+    const inputDir = path.join(stageRoot, 'input');
+    const inputAsar = path.join(inputDir, 'app.asar');
+    const srcDir = path.join(stageRoot, 'app-src');
+    const stagedAsar = path.join(stageRoot, 'out', 'app.asar');
+    const realUnpacked = asarPath + '.unpacked';
 
     try {
-        extractAsar(asarPath, srcDir);
-        extracted = true;
+        ensureDir(inputDir);
+        ensureDir(path.dirname(stagedAsar));
+        fs.copyFileSync(sourceAsar, inputAsar);
+        if (fs.existsSync(realUnpacked)) copyDir(realUnpacked, inputAsar + '.unpacked');
+        extractAsar(inputAsar, srcDir);
 
         patchLsDefaults(srcDir, args.endpoints, manifest);
         patchMain(srcDir);
-        writeProxyModule(srcDir, args.rewrite);
-        patchPreload(srcDir);
+        writeProxyModule(srcDir, args.rewrite, args.endpoints);
 
         const plan = unpackPlan(before);
         if (plan.dirPrefix || plan.files.length)
             ok('将保留 unpk：目录 ' + (plan.dirPrefix || '无') + '；根级文件 ' + (plan.files.join(', ') || '无'));
         else warn('原始 asar 没有 unpk 条目');
 
-        packAsar(srcDir, tmpPath, plan);
-        mergeUnpacked(tmpPath + '.unpacked', asarPath + '.unpacked');
-        const after = verifyPacked(tmpPath, {
+        packAsar(srcDir, stagedAsar, plan);
+        const after = verifyPacked(stagedAsar, {
             unpackedCount: before.files.filter(f => f.unpacked).length
         });
+        verifyUnpackedUnchanged(stagedAsar + '.unpacked', realUnpacked);
 
-        probeWritable(asarPath);
-        info('原子替换 app.asar …');
-        fs.renameSync(tmpPath, asarPath);
+        assertNotRunning('提交补丁');
+        if (sha256File(asarPath) !== current.sha256) die('提交前当前 app.asar 已变化，拒绝提交');
+        if (sha256File(pristine.bakPath) !== pristine.sha256) die('提交前原版备份发生变化，拒绝提交');
+
+        installAsarTransaction(res, asarPath, stagedAsar, {
+            expectedBeforeSha: current.sha256,
+            expectedSha: after.sha256,
+            onInstalled: (actual) => {
+                manifest.patched = { size: actual.size, sha256: actual.sha256, recordedAt: new Date().toISOString() };
+                saveManifest(res, manifest);
+            }
+        });
         ok('新包已生效：' + human(after.size) + '，sha256 ' + after.sha256.slice(0, 16) + '…');
     } finally {
-        if (fs.existsSync(tmpPath)) rmrf(tmpPath);
-        if (extracted) rmrf(srcDir);
+        rmrf(stageRoot);
     }
-
-    const finalParsed = parseAsar(asarPath);
-    manifest.patched = { size: finalParsed.size, sha256: finalParsed.sha256, recordedAt: new Date().toISOString() };
-    saveManifest(res, manifest);
 
     console.log('');
     ok('补丁完成，退出码 0');
@@ -772,11 +1001,20 @@ function main() {
     console.log('');
 }
 
-try {
-    main();
-    process.exit(0);
-} catch (e) {
-    if (process.env.AGX_DEBUG) console.error(e.stack || e);
-    else if (!e || !e.printed) fail(String((e && e.message) || e));
-    process.exit(1);
+if (require.main === module) {
+    try {
+        main();
+        process.exit(0);
+    } catch (e) {
+        if (process.env.AGX_DEBUG) console.error(e.stack || e);
+        else if (!e || !e.printed) fail(String((e && e.message) || e));
+        process.exit(1);
+    }
 }
+
+module.exports = {
+    parseArgs, resolveResources, queryProcessState, assertNotRunning, probeWritable,
+    parseAsar, sha256File, asarIdentity, ensurePristine, recoverTransaction,
+    installAsarTransaction, rollback, main, loadManifest, manifestPath, txnJournalPath,
+    verifyUnpackedUnchanged
+};
