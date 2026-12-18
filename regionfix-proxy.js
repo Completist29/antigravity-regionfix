@@ -1,21 +1,22 @@
 'use strict';
 /*
- * AntigravityRegionFix v2.1 —— 运行时代理（会被复制进 app.asar 的 dist/patchProxy.js）
+ * AntigravityRegionFix v2.2 —— 运行时代理（会被复制进 app.asar 的 dist/patchProxy.js）
  *
- * 设计原则（与原脚本最大的不同）：
- *   1. 只改写 loadCodeAssist 这一份响应：摘掉 ineligibleTiers（v1）或再换档位（v2）。
- *      其余业务 JSON 一律原样透传，绝不把 403/400 改成 200、绝不吞掉真实错误。
- *   2. 响应按块流式转发，不整包缓冲 —— 否则 SSE 流式输出会被卡住。
- *   3. 端口监听失败只记录、不抛异常 —— 原脚本在 main.js 第 2 行 listen，
- *      而单实例锁在第 84 行，重复启动会因 EADDRINUSE 直接崩掉。
- *   4. 改写策略来自 --rewrite 写入的 dist/regionfix-config.json，默认 v1；
- *      环境变量 AGY_REGIONFIX_REWRITE 可覆盖，设 off 即纯直通取证。
+ * 设计原则：
+ *   1. 只改写 loadCodeAssist 的 HTTP 200 JSON 响应；其他路径/状态一律原样透传。
+ *   2. 非目标响应按块 pipeline 转发；目标响应最多缓冲 4MB，超限明确报错，不截断冒充成功。
+ *   3. 日志默认只记元数据；正文预览必须显式设置 AGY_REGIONFIX_LOG_BODY=1。
+ *   4. 只在需要时监听 28888/28889；监听失败只记录、不抛异常，避免重复启动客户端时崩溃。
+ *   5. 环境变量覆盖上游主机必须显式设置 AGY_REGIONFIX_ALLOW_CUSTOM_HOSTS=1，避免静默改道。
  *
  * 环境变量：
- *   AGY_REGIONFIX_LOG      日志路径，默认 %APPDATA%\Antigravity\logs\regionfix-proxy.log
- *   AGY_REGIONFIX_REWRITE  v1 | v2 | off（覆盖包内配置）
- *   AGY_REGIONFIX_CCPA_HOST 28888 端口的真实上游，默认 daily-cloudcode-pa.googleapis.com
- *   AGY_REGIONFIX_API_HOST  28889 端口的真实上游，默认 generativelanguage.googleapis.com
+ *   AGY_REGIONFIX_LOG              日志路径，默认 %APPDATA%\Antigravity\logs\regionfix-proxy.log
+ *   AGY_REGIONFIX_REWRITE          v1 | v2 | off（覆盖包内配置）
+ *   AGY_REGIONFIX_LOG_BODY         1 = 额外记录请求/改写正文预览（默认关闭）
+ *   AGY_REGIONFIX_TIMEOUT_MS       上游空闲超时毫秒，默认 300000
+ *   AGY_REGIONFIX_CCPA_HOST        28888 端口的真实上游（需 ALLOW_CUSTOM_HOSTS=1）
+ *   AGY_REGIONFIX_API_HOST         28889 端口的真实上游（需 ALLOW_CUSTOM_HOSTS=1）
+ *   AGY_REGIONFIX_ALLOW_CUSTOM_HOSTS 1 = 允许上面的主机覆盖
  */
 
 const http = require('http');
@@ -24,74 +25,110 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const zlib = require('zlib');
+const { promisify } = require('util');
+const { pipeline } = require('stream');
 
 const LOG_PATH = process.env.AGY_REGIONFIX_LOG ||
     path.join(process.env.APPDATA || os.tmpdir(), 'Antigravity', 'logs', 'regionfix-proxy.log');
-// [做什么] 决定改写策略：环境变量 > 包内 regionfix-config.json > 默认 v1
-// [为什么] 用户双击启动客户端时带不了环境变量，策略必须能从包里读出来；
-//          off 表示纯直通只记录，用于单纯取证
-function resolveRewriteMode() {
-    let baked = 'v1';
+const MAX_LOG_BYTES = 8 * 1024 * 1024;
+const MAX_COLLECT = 4 * 1024 * 1024;
+const MAX_LOG_BODY = 4000;
+const MAX_LOG_PREVIEW = 20000;
+const LOG_BODY = /^(1|true|yes|on)$/i.test(String(process.env.AGY_REGIONFIX_LOG_BODY || '').trim());
+const ALLOW_CUSTOM_HOSTS = /^(1|true|yes|on)$/i.test(String(process.env.AGY_REGIONFIX_ALLOW_CUSTOM_HOSTS || '').trim());
+const TIMEOUT_MS = (() => {
+    const n = Number(process.env.AGY_REGIONFIX_TIMEOUT_MS);
+    return Number.isFinite(n) && n > 0 ? n : 300000;
+})();
+const HOP_BY_HOP = new Set([
+    'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+    'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'
+]);
+
+function readBakedConfig() {
     try {
         const cfgPath = path.join(__dirname, 'regionfix-config.json');
         if (fs.existsSync(cfgPath)) {
             const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-            if (cfg && typeof cfg.rewrite === 'string') baked = cfg.rewrite;
+            return cfg && typeof cfg === 'object' ? cfg : {};
         }
     } catch (e) { /* 配置缺失/损坏时退回默认 */ }
-    const raw = String(process.env.AGY_REGIONFIX_REWRITE || baked || 'v1').trim().toLowerCase();
+    return {};
+}
+
+// [做什么] 决定改写策略：环境变量 > 包内 regionfix-config.json > 默认 v1
+// [为什么] 用户双击启动客户端时带不了环境变量，策略必须能从包里读出来；
+//          off 表示纯直通，不改任何上游响应，用于取证
+function resolveRewriteMode() {
+    const cfg = readBakedConfig();
+    const raw = String(process.env.AGY_REGIONFIX_REWRITE || cfg.rewrite || 'v1').trim().toLowerCase();
     if (raw === 'off' || raw === 'none' || raw === '0') return '';
-    return raw === '1' ? 'v1' : raw;
+    if (raw === '1') return 'v1';
+    if (raw === 'v1' || raw === 'v2') return raw;
+    return 'v1';
 }
+
+// [做什么] 决定需要监听哪些本地端口 [为什么] --endpoints=ccpa 时 28889 无人使用，
+//           不应无谓监听；未写入该字段的旧配置按 both 兼容
+function resolveEndpointsMode() {
+    return readBakedConfig().endpoints === 'ccpa' ? 'ccpa' : 'both';
+}
+
 const REWRITE = resolveRewriteMode();
-const MAX_LOG_BYTES = 8 * 1024 * 1024;
-const MAX_COLLECT = 4 * 1024 * 1024;   // 单次响应最多留存 4MB 原始字节用于解压
-const MAX_PREVIEW = 20000;             // 解压后写入日志的正文上限
 
-function rotate() {
-    try {
-        const st = fs.statSync(LOG_PATH);
-        if (st.size > MAX_LOG_BYTES) fs.renameSync(LOG_PATH, LOG_PATH + '.1');
-    } catch (e) { /* 文件不存在等，忽略 */ }
+let logQueue = Promise.resolve();
+function flushLogs() { return logQueue; }
+
+// [做什么] 异步串行写日志并在 8MB 时轮转 [为什么] 代理运行在 Electron 主进程，
+//           同步磁盘写入会阻塞主线程；日志失败也不能影响转发
+function logEntry(obj, logPath = LOG_PATH) {
+    const line = JSON.stringify(obj) + '\n';
+    logQueue = logQueue.then(async () => {
+        try {
+            await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
+            let rotate = false;
+            try {
+                const st = await fs.promises.stat(logPath);
+                rotate = st.size + Buffer.byteLength(line, 'utf8') > MAX_LOG_BYTES;
+            } catch (e) { /* 文件尚不存在 */ }
+            if (rotate) {
+                try { await fs.promises.rename(logPath, logPath + '.1'); } catch (e) { /* 忽略 */ }
+            }
+            await fs.promises.appendFile(logPath, line, 'utf8');
+        } catch (e) { /* 日志失败不得影响转发 */ }
+    });
+    return logQueue;
 }
 
-function log(obj) {
-    try {
-        rotate();
-        fs.mkdirSync(path.dirname(LOG_PATH), { recursive: true });
-        fs.appendFileSync(LOG_PATH, JSON.stringify(obj) + '\n');
-    } catch (e) { /* 日志失败不得影响转发 */ }
-}
+const gunzip = promisify(zlib.gunzip);
+const inflate = promisify(zlib.inflate);
+const brotliDecompress = promisify(zlib.brotliDecompress);
 
-function redactHeaders(h) {
-    const out = {};
-    for (const k of Object.keys(h || {})) {
-        out[k] = /authorization|cookie|x-goog-api-key|token|secret/i.test(k) ? '[redacted]' : h[k];
-    }
-    return out;
-}
-
-// [做什么] 按 content-encoding 解压后取文本 [为什么] Google 端点默认 gzip，
-//           直接读原始字节只会得到乱码，取证等于白做
-function decodeBody(buf, encoding) {
+// [做什么] 按 content-encoding 异步解压 [为什么] Google 端点默认 gzip；异步处理避免阻塞主进程
+async function decodeBody(buf, encoding) {
     const enc = String(encoding || '').toLowerCase();
     try {
-        if (enc.indexOf('gzip') >= 0) return zlib.gunzipSync(buf).toString('utf8');
-        if (enc.indexOf('br') >= 0) return zlib.brotliDecompressSync(buf).toString('utf8');
-        if (enc.indexOf('deflate') >= 0) return zlib.inflateSync(buf).toString('utf8');
+        if (enc.indexOf('gzip') >= 0) return (await gunzip(buf)).toString('utf8');
+        if (enc.indexOf('br') >= 0) return (await brotliDecompress(buf)).toString('utf8');
+        if (enc.indexOf('deflate') >= 0) return (await inflate(buf)).toString('utf8');
+        return buf.toString('utf8');
     } catch (e) {
-        return null; // 截断/半包，退回原始字节的 base64
+        return null;
     }
-    return buf.toString('utf8');
 }
 
-// [做什么] loadCodeAssist 响应改写变体（仅 AGY_REGIONFIX_REWRITE 非空时启用）
+// [做什么] 仅匹配目标 RPC 路径 [为什么] 上一版会改写所有含相近字段的 JSON；
+//           loadCodeAssist 是本项目唯一需要处理的响应
+function isRewriteTargetPath(reqPath) {
+    return /(?:^|[/:])loadCodeAssist(?:$|[?/#])/.test(String(reqPath || ''));
+}
+
+// [做什么] loadCodeAssist 响应改写变体
 // [为什么] 服务端对免费档返回 ineligibleTiers(reasonCode=UNSUPPORTED_LOCATION)，
-//          客户端读到后把档位置空并走 ineligible 分支；改写只针对这一份响应，
-//          不触碰任何其他 JSON，避免误伤 business 接口
-//   v1 / 1 : 删掉 ineligibleTiers（赌「字段非空即判死」）
+//          客户端读到后把档位置空并走 ineligible 分支；改写只针对这一份响应
+//   v1 / 1 : 删掉 ineligibleTiers
 //   v2     : 再把 currentTier/allowedTiers 换成不需要自备 GCP 项目的 free-tier
-function variantLoadCodeAssist(data) {
+function variantLoadCodeAssist(data, mode = REWRITE) {
     const isCodeAssist = data && (
         Array.isArray(data.ineligibleTiers) ||
         Array.isArray(data.allowedTiers) ||
@@ -104,7 +141,7 @@ function variantLoadCodeAssist(data) {
         delete data.ineligibleTiers;
         changed = true;
     }
-    if (REWRITE === 'v2') {
+    if (mode === 'v2') {
         // free-tier 是 Google 托管项目，不需要用户自备 cloudaicompanionProject；
         // userDefinedCloudaicompanionProject 必须为 false，否则客户端仍会要项目
         const freeTier = {
@@ -124,153 +161,397 @@ function variantLoadCodeAssist(data) {
     return changed ? data : null;
 }
 
-function rewriteJson(status, contentType, rawBody, encoding) {
-    if (!REWRITE) return null;
+// [做什么] 只对 loadCodeAssist 的 200 JSON 响应执行改写 [为什么] 路径、状态码和内容类型
+//           三重限制，避免把 4xx/5xx 错误或无关 JSON 改写成功/改坏
+async function rewriteJson(status, contentType, rawBody, encoding, reqPath, mode = REWRITE) {
+    if (!mode) return null;
+    if (status !== 200) return null;
+    if (!isRewriteTargetPath(reqPath)) return null;
     if (!/application\/json/i.test(contentType || '')) return null;
-    const text = decodeBody(rawBody, encoding);
+    const text = await decodeBody(rawBody, encoding);
     if (!text) return null;
     let data;
     try { data = JSON.parse(text); } catch (e) { return null; }
-    const next = variantLoadCodeAssist(data);
+    const next = variantLoadCodeAssist(data, mode);
     if (!next) return null;
-    // 改完按未压缩正文发回，必须同时去掉 content-encoding，否则客户端解压失败
-    return { status: 200, body: Buffer.from(JSON.stringify(next), 'utf8'), identity: true };
+    return { status: 200, body: Buffer.from(JSON.stringify(next), 'utf8') };
 }
 
-function createProxy(port, targetHost) {
+// [做什么] 去掉逐跳头和逐跳头里声明的扩展头 [为什么] 直接把连接级头转发给另一段连接，
+//           可能产生转发畸形或请求走私类问题
+function filterHeaders(headers, host) {
+    const out = {};
+    const drop = new Set(HOP_BY_HOP);
+    const conn = headers && headers.connection;
+    if (conn) {
+        const tokens = Array.isArray(conn) ? conn.join(',').split(',') : String(conn).split(',');
+        for (const t of tokens) {
+            const k = t.trim().toLowerCase();
+            if (k) drop.add(k);
+        }
+    }
+    for (const [k, v] of Object.entries(headers || {})) {
+        const lk = String(k).toLowerCase();
+        if (drop.has(lk) || lk === 'host' || v === undefined) continue;
+        out[k] = v;
+    }
+    if (host) out.host = host;
+    return out;
+}
+
+function parseRequestPath(raw) {
+    const s = String(raw || '/');
+    if (/^https?:\/\//i.test(s)) {
+        try {
+            const u = new URL(s);
+            return (u.pathname || '/') + (u.search || '');
+        } catch (e) {
+            return '/';
+        }
+    }
+    return s.startsWith('/') ? s : '/' + s;
+}
+
+function safeUrl(reqPath) {
+    return String(reqPath || '/').split('#')[0].split('?')[0];
+}
+
+function sendJson(clientRes, status, obj) {
+    if (clientRes.writableEnded || clientRes.destroyed || clientRes.headersSent) return false;
+    const body = Buffer.from(JSON.stringify(obj), 'utf8');
+    clientRes.writeHead(status, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(body.length),
+        'cache-control': 'no-store'
+    });
+    clientRes.end(body);
+    return true;
+}
+
+function writeHeadSafe(res, status, statusMessage, headers) {
+    if (statusMessage) res.writeHead(status, statusMessage, headers);
+    else res.writeHead(status, headers);
+}
+
+function upstreamHostHeader(host, port) {
+    return port === 443 ? host : host + ':' + port;
+}
+
+function resolveTargetHost(envName, defaultHost) {
+    const custom = process.env[envName];
+    if (!custom) return defaultHost;
+    if (ALLOW_CUSTOM_HOSTS) return custom;
+    logEntry({
+        t: new Date().toISOString(), dir: 'config-warning',
+        message: envName + ' ignored (set AGY_REGIONFIX_ALLOW_CUSTOM_HOSTS=1 to override)'
+    }, LOG_PATH);
+    return defaultHost;
+}
+
+// [做什么] 创建代理 HTTP 服务但暂不 listen [为什么] start() 统一监听；测试可传本地 HTTP
+//           上游与端口 0，避免真的访问 Google
+function createProxy(port, targetHost, options = {}) {
+    const transport = options.transport || https;
+    const targetPort = options.targetPort || 443;
+    const rewriteMode = options.rewriteMode !== undefined ? options.rewriteMode : REWRITE;
+    const logPath = options.logPath || LOG_PATH;
+    const logBody = options.logBody !== undefined ? options.logBody : LOG_BODY;
+    const timeoutMs = options.timeoutMs !== undefined ? options.timeoutMs : TIMEOUT_MS;
+    const hostHeader = upstreamHostHeader(targetHost, targetPort);
+
     const server = http.createServer((clientReq, clientRes) => {
-        const reqChunks = [];
+        const reqPath = parseRequestPath(clientReq.url);
+        const logUrl = safeUrl(reqPath);
         let reqBytes = 0;
+        let reqPreview = [];
+        let reqPreviewBytes = 0;
+        let reqLogged = false;
+        let proxyReq = null;
+        let replied = false;
 
-        clientReq.on('error', () => { /* 客户端中断，忽略 */ });
-        clientReq.on('data', (c) => { reqChunks.push(c); reqBytes += c.length; });
-
-        clientReq.on('end', () => {
-            const reqBody = Buffer.concat(reqChunks);
-            let reqPath = clientReq.url || '/';
-            if (/^https?:\/\//i.test(reqPath)) reqPath = reqPath.replace(/^https?:\/\/[^/]+/i, '');
-
-            log({
+        function writeReqLog(extra) {
+            if (reqLogged) return;
+            reqLogged = true;
+            const entry = {
                 t: new Date().toISOString(), dir: 'req', port, target: targetHost,
-                method: clientReq.method, url: reqPath,
-                headers: redactHeaders(clientReq.headers), reqBytes,
-                reqPreview: reqBody.length ? reqBody.slice(0, 4000).toString('utf8') : ''
-            });
+                method: clientReq.method, url: logUrl, reqBytes
+            };
+            if (extra) Object.assign(entry, extra);
+            if (logBody) entry.preview = Buffer.concat(reqPreview).toString('utf8');
+            logEntry(entry, logPath);
+        }
 
-            const headers = Object.assign({}, clientReq.headers, { host: targetHost });
-            const proxyReq = https.request({
-                hostname: targetHost, port: 443, path: reqPath,
-                method: clientReq.method, headers, servername: targetHost
-            }, (proxyRes) => {
-                const resChunks = [];
-                let resBytes = 0;
-
-                // 直通模式：数据一到就原样回写状态行与响应头，保证流式不被卡住。
-                // 改写模式才需要攒满整包（要改 JSON 就必须先有完整 body）。
-                if (!REWRITE) {
-                    proxyRes.on('data', (c) => {
-                        if (!clientRes.headersSent) {
-                            clientRes.writeHead(proxyRes.statusCode, proxyRes.headers);
-                        }
-                        resBytes += c.length;
-                        if (resBytes <= MAX_COLLECT) resChunks.push(c);
-                        if (!clientRes.write(c)) {
-                            proxyReq.pause();
-                            clientRes.once('drain', () => proxyReq.resume());
-                        }
-                    });
-                } else {
-                    proxyRes.on('data', (c) => {
-                        resBytes += c.length;
-                        if (resBytes <= MAX_COLLECT) resChunks.push(c);
-                    });
-                }
-
-                proxyRes.on('end', () => {
-                    const ct = proxyRes.headers['content-type'] || '';
-                    const enc = proxyRes.headers['content-encoding'] || '';
-                    const collected = Buffer.concat(resChunks);
-                    const decoded = decodeBody(collected, enc);
-                    log({
-                        t: new Date().toISOString(), dir: 'res', port, method: clientReq.method, url: reqPath,
-                        status: proxyRes.statusCode, contentType: ct, resBytes,
-                        encoded: enc,
-                        truncated: resBytes > MAX_COLLECT,
-                        decodedBytes: decoded ? decoded.length : 0,
-                        // 解压后的正文预览（未压缩时与原始文本相同）
-                        preview: decoded ? decoded.slice(0, MAX_PREVIEW) : '',
-                        // 解压失败（半包/非文本）时保留原始字节，便于事后自行解码
-                        rawB64: decoded ? '' : collected.slice(0, 262144).toString('base64')
-                    });
-                    if (!REWRITE) {
-                        if (!clientRes.headersSent) clientRes.writeHead(proxyRes.statusCode, proxyRes.headers);
-                        clientRes.end();
-                        return;
-                    }
-                    const full = collected;
-                    const patched = rewriteJson(proxyRes.statusCode, ct, full, enc);
-                    const outHeaders = Object.assign({}, proxyRes.headers);
-                    const body = patched ? patched.body : full;
-                    outHeaders['content-length'] = String(body.length);
-                    if (patched) {
-                        // 改写后的正文是未压缩文本，编码头必须同步摘掉
-                        if (patched.identity) delete outHeaders['content-encoding'];
-                        if (!/json/i.test(outHeaders['content-type'] || '')) {
-                            outHeaders['content-type'] = 'application/json; charset=utf-8';
-                        }
-                        log({
-                            t: new Date().toISOString(), dir: 'rewrite', url: reqPath, mode: REWRITE,
-                            inBytes: full.length, outBytes: body.length,
-                            preview: body.toString('utf8').slice(0, 600)
-                        });
-                    }
-                    clientRes.writeHead(patched ? patched.status : proxyRes.statusCode, outHeaders);
-                    clientRes.end(body);
-                });
-
-                proxyRes.on('error', (e) => {
-                    log({ t: new Date().toISOString(), dir: 'res-error', url: reqPath, error: e.message });
-                    try { clientRes.destroy(); } catch (_) { /* ignore */ }
-                });
-            });
-
-            proxyReq.on('error', (e) => {
-                log({ t: new Date().toISOString(), dir: 'upstream-error', port, url: reqPath, error: e.message });
-                if (!clientRes.headersSent) clientRes.writeHead(502);
-                clientRes.end();
-            });
-
-            clientRes.on('close', () => { try { proxyReq.destroy(); } catch (_) { /* ignore */ } });
-            proxyReq.end(reqBody);
+        clientReq.on('data', (c) => {
+            reqBytes += c.length;
+            if (logBody && reqPreviewBytes < MAX_LOG_BODY) {
+                const take = c.subarray(0, Math.min(c.length, MAX_LOG_BODY - reqPreviewBytes));
+                reqPreview.push(Buffer.from(take));
+                reqPreviewBytes += take.length;
+            }
         });
-    });
+        clientReq.on('end', () => writeReqLog());
+        clientReq.on('aborted', () => writeReqLog({ aborted: true }));
+        clientReq.on('error', () => { if (proxyReq) proxyReq.destroy(); });
 
-    server.on('error', (e) => {
-        // 关键修复：原脚本在这里是未捕获异常，重复启动会让整个客户端崩溃
-        log({ t: new Date().toISOString(), dir: 'listen-error', port, error: e.message });
-        console.error('[RegionFix] 代理端口 ' + port + ' 监听失败：' + e.message);
-    });
+        function handleResponse(proxyRes) {
+            const resStartedAt = Date.now();
+            const status = proxyRes.statusCode || 502;
+            const contentType = String(proxyRes.headers['content-type'] || '');
+            const contentEncoding = String(proxyRes.headers['content-encoding'] || '');
+            const isTarget = !!rewriteMode &&
+                clientReq.method !== 'HEAD' &&
+                status === 200 &&
+                /application\/json/i.test(contentType) &&
+                isRewriteTargetPath(reqPath);
+            let mode = isTarget ? 'buffer' : 'pass';
+            const declaredLength = Number(proxyRes.headers['content-length']);
+            if (mode === 'buffer' && Number.isFinite(declaredLength) && declaredLength > MAX_COLLECT) {
+                mode = 'pass';
+                logEntry({
+                    t: new Date().toISOString(), dir: 'rewrite-skip', port,
+                    url: logUrl, reason: 'content-length-limit'
+                }, logPath);
+            }
 
-    server.listen(port, '127.0.0.1', () => {
-        log({ t: new Date().toISOString(), dir: 'listen', port, target: targetHost });
-        console.log('[RegionFix] 代理已监听 127.0.0.1:' + port + ' -> https://' + targetHost);
+            let resBytes = 0;
+            let resPreview = [];
+            let resPreviewBytes = 0;
+            const captureResPreview = (c) => {
+                if (!logBody || resPreviewBytes >= MAX_LOG_BODY) return;
+                const take = c.subarray(0, Math.min(c.length, MAX_LOG_BODY - resPreviewBytes));
+                resPreview.push(Buffer.from(take));
+                resPreviewBytes += take.length;
+            };
+            const finishLog = (extra) => {
+                const entry = {
+                    t: new Date().toISOString(), dir: 'res', port, target: targetHost,
+                    method: clientReq.method, url: logUrl, status, contentType, contentEncoding,
+                    resBytes, durationMs: Date.now() - resStartedAt
+                };
+                if (extra) Object.assign(entry, extra);
+                if (logBody && !contentEncoding && resPreview.length) {
+                    entry.preview = Buffer.concat(resPreview).toString('utf8');
+                }
+                logEntry(entry, logPath);
+            };
+
+            if (mode === 'pass') {
+                const outHeaders = filterHeaders(proxyRes.headers);
+                try {
+                    writeHeadSafe(clientRes, status, proxyRes.statusMessage, outHeaders);
+                } catch (e) {
+                    replied = true;
+                    if (!clientRes.destroyed) clientRes.destroy();
+                    try { proxyRes.destroy(); } catch (_) { /* ignore */ }
+                    logEntry({
+                        t: new Date().toISOString(), dir: 'res-error', port, url: logUrl,
+                        error: e.code || e.message
+                    }, logPath);
+                    return;
+                }
+                replied = true;
+                proxyRes.on('data', (c) => {
+                    resBytes += c.length;
+                    captureResPreview(c);
+                });
+                pipeline(proxyRes, clientRes, (err) => {
+                    finishLog(err ? { error: err.code || err.message } : {});
+                });
+                return;
+            }
+
+            const chunks = [];
+            let total = 0;
+            let bufferFailed = false;
+            const failBuffered = (dir, payload, statusCode) => {
+                if (replied) return;
+                bufferFailed = true;
+                replied = true;
+                logEntry({
+                    t: new Date().toISOString(), dir, port, url: logUrl,
+                    error: payload.error || 'rewrite-failed', resBytes: total
+                }, logPath);
+                sendJson(clientRes, statusCode, payload);
+            };
+
+            proxyRes.on('data', (c) => {
+                if (bufferFailed) return;
+                total += c.length;
+                resBytes = total;
+                if (total > MAX_COLLECT) {
+                    failBuffered('rewrite-limit', { error: 'regionfix rewrite response exceeded the size limit' }, 502);
+                    try { proxyRes.destroy(); } catch (_) { /* ignore */ }
+                    return;
+                }
+                chunks.push(c);
+                captureResPreview(c);
+            });
+            proxyRes.on('error', (e) => {
+                if (bufferFailed || replied) return;
+                failBuffered('res-error', { error: 'regionfix upstream response error' }, 502);
+            });
+            proxyRes.on('aborted', () => {
+                if (bufferFailed || replied) return;
+                failBuffered('res-error', { error: 'regionfix upstream response aborted' }, 502);
+            });
+            proxyRes.on('end', async () => {
+                if (bufferFailed || replied) return;
+                resBytes = total;
+                const raw = Buffer.concat(chunks);
+                let patched = null;
+                try {
+                    patched = await rewriteJson(status, contentType, raw, contentEncoding, reqPath, rewriteMode);
+                } catch (e) {
+                    patched = null;
+                }
+                if (clientRes.destroyed || clientRes.writableEnded) {
+                    replied = true;
+                    finishLog({ error: 'client-closed' });
+                    return;
+                }
+                const outHeaders = filterHeaders(proxyRes.headers);
+                delete outHeaders['transfer-encoding'];
+                outHeaders['content-length'] = String(patched ? patched.body.length : raw.length);
+                if (patched) {
+                    delete outHeaders['content-encoding'];
+                    delete outHeaders['etag'];
+                    delete outHeaders['content-md5'];
+                    delete outHeaders['digest'];
+                    if (!/json/i.test(outHeaders['content-type'] || '')) {
+                        outHeaders['content-type'] = 'application/json; charset=utf-8';
+                    }
+                    logEntry({
+                        t: new Date().toISOString(), dir: 'rewrite', port, target: targetHost,
+                        url: logUrl, mode: rewriteMode, status,
+                        inBytes: raw.length, outBytes: patched.body.length
+                    }, logPath);
+                    if (logBody) {
+                        logEntry({
+                            t: new Date().toISOString(), dir: 'rewrite-preview', url: logUrl,
+                            preview: patched.body.toString('utf8').slice(0, MAX_LOG_PREVIEW)
+                        }, logPath);
+                    }
+                }
+                try {
+                    writeHeadSafe(clientRes, patched ? patched.status : status, proxyRes.statusMessage, outHeaders);
+                    clientRes.end(patched ? patched.body : raw);
+                } catch (e) {
+                    if (!clientRes.destroyed) clientRes.destroy();
+                }
+                replied = true;
+                finishLog({ rewritten: !!patched });
+            });
+        }
+
+        try {
+            const headers = filterHeaders(clientReq.headers, hostHeader);
+            proxyReq = transport.request({
+                hostname: targetHost,
+                port: targetPort,
+                path: reqPath,
+                method: clientReq.method,
+                headers,
+                servername: targetHost
+            }, handleResponse);
+        } catch (e) {
+            writeReqLog({ error: e.code || e.message });
+            if (!replied) {
+                replied = true;
+                sendJson(clientRes, 502, { error: 'regionfix request setup failed' });
+            }
+            clientReq.resume();
+            return;
+        }
+
+        if (timeoutMs > 0) {
+            proxyReq.setTimeout(timeoutMs, () => {
+                proxyReq.destroy(Object.assign(new Error('upstream timeout'), { code: 'ETIMEDOUT' }));
+            });
+        }
+
+        proxyReq.on('error', (e) => {
+            const dir = e && e.code === 'ETIMEDOUT' ? 'upstream-timeout' : 'upstream-error';
+            logEntry({
+                t: new Date().toISOString(), dir, port, target: targetHost,
+                method: clientReq.method, url: logUrl, errorCode: (e && e.code) || 'ERROR'
+            }, logPath);
+            if (!replied) {
+                replied = true;
+                sendJson(clientRes, e && e.code === 'ETIMEDOUT' ? 504 : 502, { error: 'regionfix upstream error' });
+            } else if (!clientRes.destroyed) {
+                clientRes.destroy();
+            }
+        });
+
+        clientRes.on('close', () => {
+            if (!replied && proxyReq) {
+                try { proxyReq.destroy(); } catch (_) { /* ignore */ }
+            }
+        });
+
+        clientReq.pipe(proxyReq);
     });
 
     return server;
 }
 
 function start() {
+    const mode = resolveEndpointsMode();
     const list = [
-        { port: 28888, host: process.env.AGY_REGIONFIX_CCPA_HOST || 'daily-cloudcode-pa.googleapis.com' },
-        { port: 28889, host: process.env.AGY_REGIONFIX_API_HOST || 'generativelanguage.googleapis.com' }
+        {
+            port: 28888,
+            host: resolveTargetHost('AGY_REGIONFIX_CCPA_HOST', 'daily-cloudcode-pa.googleapis.com')
+        }
     ];
+    if (mode === 'both') {
+        list.push({
+            port: 28889,
+            host: resolveTargetHost('AGY_REGIONFIX_API_HOST', 'generativelanguage.googleapis.com')
+        });
+    }
+    const servers = [];
     for (const item of list) {
         try {
-            createProxy(item.port, item.host);
+            const server = createProxy(item.port, item.host);
+            server.on('error', (e) => {
+                logEntry({
+                    t: new Date().toISOString(), dir: 'listen-error', port: item.port,
+                    errorCode: e.code || 'ERROR', error: e.message
+                }, LOG_PATH);
+                console.error('[RegionFix] 代理端口 ' + item.port + ' 监听失败：' + e.message);
+            });
+            server.listen(item.port, '127.0.0.1', () => {
+                logEntry({
+                    t: new Date().toISOString(), dir: 'listen', port: item.port, target: item.host
+                }, LOG_PATH);
+                console.log('[RegionFix] 代理已监听 127.0.0.1:' + item.port + ' -> https://' + item.host);
+            });
+            servers.push(server);
         } catch (e) {
             console.error('[RegionFix] 代理启动失败（' + item.port + '）：' + e.message);
         }
     }
+    return servers;
 }
 
-start();
+module.exports = {
+    createProxy,
+    start,
+    isRewriteTargetPath,
+    variantLoadCodeAssist,
+    rewriteJson,
+    resolveRewriteMode,
+    resolveEndpointsMode,
+    flushLogs,
+    LOG_PATH,
+    MAX_COLLECT
+};
+
+// [做什么] 被 Electron 主进程 require 时自动启动；测试用 AGY_REGIONFIX_NO_START=1 只导入工具
+if (process.env.AGY_REGIONFIX_NO_START !== '1') {
+    try {
+        start();
+    } catch (e) {
+        console.error('[RegionFix] 代理启动失败：' + e.message);
+    }
+}
