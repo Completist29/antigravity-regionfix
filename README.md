@@ -73,21 +73,22 @@ Antigravity.exe
             └─→ generativelanguage.googleapis.com           ← untouched, direct
 ```
 
-The script makes three minimal changes inside `resources/app.asar`:
+The script makes four minimal changes inside `resources/app.asar`:
 
 | Location | Change |
 | --- | --- |
 | `dist/lsDefaults.js` | `LS_CLOUD_CODE_ENDPOINT` points to `http://127.0.0.1:28888` |
 | `dist/main.js` | `require("./patchProxy")` inserted at line 2 (before the single-instance lock) |
-| `dist/patchProxy.js` | New: local proxy that rewrites only the `loadCodeAssist` response and passes all other JSON through unchanged |
+| `dist/patchProxy.js` | New: local proxy that rewrites only HTTP 200 JSON responses whose request path is `loadCodeAssist`; all other paths, status codes, content types and streaming responses pass through unchanged |
+| `dist/regionfix-config.json` | New: stores the `rewrite` strategy and the endpoint mode (`ccpa`/`both`) |
 
-All other unpacked entries and the entire business code inside the asar stay as they are. The number of unpacked entries changes between versions (377 in 2.36.0, 378 in 2.40.0); after repacking the script asserts that the count matches the original and aborts on mismatch, leaving the original `app.asar` in place.
+The script does not inject any page/preload hook and does not modify authentication or user fields. All other unpacked entries and the entire business code inside the asar stay as they are. The number of unpacked entries changes between versions (377 in 2.36.0, 378 in 2.40.0); after repacking the script asserts that the count matches the original, verifies every unpacked file is byte-for-byte unchanged, and aborts on mismatch, leaving the original `app.asar` in place.
 
 ---
 
 ## 4. Usage
 
-**Requirements**: Windows, Node.js ≥ 18, Antigravity installed and able to sign in.
+**Requirements**: Windows, Node.js ≥ 22.12 (the `@electron/asar` 4.x package fetched via `npx` requires it), Antigravity installed and able to sign in.
 
 ```bat
 :: 1. Fully quit Antigravity (including the tray icon) and make sure Task Manager has no
@@ -125,19 +126,20 @@ node patch-antigravity.js --verify
 node patch-antigravity.js --rollback
 ```
 
-`--verify` prints the current endpoints, injection status, rewrite strategy, backup state and process state.
+`--verify` prints the current endpoints, injection status, rewrite strategy, backup state, patch state and process state. It exits `0` only when the state is healthy or a pristine original, and `2` when the manifest/state is unknown, a transaction is unfinished, or the process state cannot be determined. If a client upgrade replaces the asar, the old backup is archived and a new backup is created for the new version; the script refuses to reuse a backup when the manifest hash does not match.
 
 ---
 
 ## 5. Logs
 
-Written to `%APPDATA%\Antigravity\logs\regionfix-proxy.log` by default (the single file rotates to `.1` once it exceeds 8 MB).
+Written to `%APPDATA%\Antigravity\logs\regionfix-proxy.log` by default (the single file rotates to `.1` once it exceeds 8 MB). Logging is asynchronous so disk I/O does not block the Electron main process.
 
-- `dir=req` / `dir=res`: request line, status code, byte count, decompressed body preview
-- `dir=rewrite`: before/after sizes and the result whenever a rewrite happens
-- `dir=upstream-error` / `res-error`: network errors
+- Default: request/response metadata only (method, sanitized path without query string, status, byte counts, duration). Headers and bodies are not logged.
+- `AGY_REGIONFIX_LOG_BODY=1`: additionally logs truncated request/rewrite body previews. Use only when needed for diagnosis, because bodies may contain sensitive data.
+- `dir=rewrite`: before/after sizes and the result whenever a rewrite happens.
+- `dir=rewrite-limit` / `dir=upstream-error` / `dir=upstream-timeout` / `dir=res-error`: explicit failures.
 
-Headers such as `authorization`, `cookie` and `token` are masked before being written.
+Request headers are never logged in the default mode; when body logs are enabled, only the body preview is added.
 
 ---
 
@@ -147,13 +149,13 @@ Headers such as `authorization`, `cookie` and `token` are masked before being wr
 Run `--verify` and check that the rewrite strategy is `v1`; then retry with `--rewrite=v2`. If it still fails, that version moved the decision elsewhere (for example server-side signing or a different RPC) and `regionfix-proxy.log` needs to be analysed again.
 
 **Q: After patching, the client shows a white screen or crashes.**
-Run `--rollback` first, then share the log. The script only ever replaces `app.asar` atomically and keeps the original on failure.
+Run `--rollback` first, then share the log. The script replaces `app.asar` through a journaled transaction and restores the original on failure.
 
 **Q: It says port 28888 is in use.**
-Another Antigravity instance or a leftover `language_server.exe` is running. End all of them and retry; the proxy itself only logs a port conflict and never crashes the client.
+Another Antigravity instance or a leftover `language_server.exe` is running. End all of them and retry; the proxy itself only logs a port conflict and never crashes the client. By default it listens only on 28888 (`--endpoints=ccpa`); `--endpoints=both` also listens on 28889.
 
 **Q: The patch stopped working after a client update.**
-An update replaces `app.asar`, so the patch disappears. Just run `node patch-antigravity.js` again — backups are isolated per version, so an old backup never overwrites a newer one.
+An update replaces `app.asar`, so the patch disappears. Just run `node patch-antigravity.js` again — backups are bound to the client version and SHA-256 manifest, and old backups are archived separately, so an old backup never overwrites a newer one.
 
 **Q: Does this touch my account or quota?**
 No. The script only modifies local client files; sign-in, quota and subscription are still decided by Google's servers. It does not solve "this account has no usable quota".
@@ -180,6 +182,7 @@ The script's runtime output is in Chinese; `--help` prints both an English and a
 - Does not lift any server-side quota; nothing here helps if the free tier is exhausted or the account has no subscription entitlement.
 - `--endpoints=both` is not verified end to end; it is off by default.
 - Every client auto-update overwrites the patch, so it has to be re-applied.
+- The proxy only rewrites `loadCodeAssist` HTTP 200 JSON responses; it does not inject page hooks or change authentication/user fields.
 
 ## 9. License
 
@@ -196,10 +199,11 @@ Attribution again: the upstream [pppopipupu/AntigravityRegionFix](https://github
 | Target platform | Windows / macOS / Linux | Windows (other platforms untested, not claimed) |
 | Antigravity 2.40.0 | Not adapted (the asar gains a root-level `icon.ico`, repacking loses the unpacked flags) | Adapted and verified on a real machine |
 | Repack self-check | None | Asserts that the unpacked entry count, endpoints and injection points match the original; aborts and keeps the original `app.asar` on mismatch |
-| Backup strategy | A single `app.asar.bak` | Isolated per client version; an old backup never overwrites a newer one |
-| Health check | None | `--verify` prints endpoints, injection status, strategy, backups and process state |
+| Backup strategy | A single `app.asar.bak` | Bound to client version and SHA-256 manifest; corrupt or mismatched backups block patch/rollback |
+| Health check | None | `--verify` prints endpoints, injection status, strategy, backups, patch state and process state |
 | Rewrite strategy | One fixed behaviour | `--rewrite=v1/v2/off`, with `v1` as the default |
-| Forensic logging | None | Structured `dir=req/res/rewrite` logs with sensitive headers masked |
+| Transaction safety | In-place overwrite | Isolated staging, journaled commit and automatic recovery of unfinished transactions |
+| Forensic logging | None | Metadata-only logs by default; body previews require `AGY_REGIONFIX_LOG_BODY=1` |
 | Diagnosing a failure | UI only | The log distinguishes "HTTP status changed", "decision moved to another RPC" and "client is not using the proxy" |
 
 In one sentence: **upstream is a PoC that can work; this version adds the answers to "how do I tell why it stopped working" and "how do I avoid breaking it on the next version".**

@@ -73,21 +73,22 @@ Antigravity.exe
             └─→ generativelanguage.googleapis.com           ← 不受影响，直连
 ```
 
-脚本对 `resources/app.asar` 做三处最小改动：
+脚本对 `resources/app.asar` 做四处最小改动：
 
 | 位置 | 改动 |
 | --- | --- |
 | `dist/lsDefaults.js` | `LS_CLOUD_CODE_ENDPOINT` 指向 `http://127.0.0.1:28888` |
 | `dist/main.js` | 第 2 行插入 `require("./patchProxy")`（早于单实例锁） |
-| `dist/patchProxy.js` | 新增：本地代理，只改写 `loadCodeAssist` 一份响应，其余 JSON 原样透传 |
+| `dist/patchProxy.js` | 新增：本地代理，只改写请求路径为 `loadCodeAssist` 的 HTTP 200 JSON 响应；其余路径、状态码、内容类型与流式响应原样透传 |
+| `dist/regionfix-config.json` | 新增：保存 `rewrite` 策略与端点模式（`ccpa`/`both`） |
 
-其余未打包（`unpacked`）条目、以及 asar 内全部业务代码保持原样。未打包条目数随版本变化（2.36.0 为 377 条、2.40.0 为 378 条），脚本重打包后会断言条目数与原版一致，不一致就中止并保留原 `app.asar`。
+脚本不注入任何页面/preload 钩子，也不修改认证或用户字段。其余未打包（`unpacked`）条目、以及 asar 内全部业务代码保持原样。未打包条目数随版本变化（2.36.0 为 377 条、2.40.0 为 378 条），脚本重打包后会断言条目数与原版一致，并逐字节验证所有未打包文件未被改动；不一致就中止并保留原 `app.asar`。
 
 ---
 
 ## 4. 使用
 
-**要求**：Windows、Node.js ≥ 18、Antigravity 已安装并可正常登录。
+**要求**：Windows、Node.js ≥ 22.12（`npx` 获取的 `@electron/asar` 4.x 要求）、Antigravity 已安装并可正常登录。
 
 ```bat
 :: 1. 完全退出 Antigravity（含托盘图标），确认任务管理器里没有 Antigravity.exe / language_server.exe
@@ -124,19 +125,20 @@ node patch-antigravity.js --verify
 node patch-antigravity.js --rollback
 ```
 
-`--verify` 会打印当前端点、注入状态、改写策略、备份情况与进程状态。
+`--verify` 会打印当前端点、注入状态、改写策略、备份情况、补丁状态与进程状态。只有状态健康或确认为原版时退出码为 `0`；清单/状态未知、存在未完成事务或进程状态无法确认时退出码为 `2`。客户端升级替换 asar 后，旧备份会被归档并为新版本创建新备份；清单哈希不一致时脚本拒绝复用备份。
 
 ---
 
 ## 5. 日志
 
-默认写入 `%APPDATA%\Antigravity\logs\regionfix-proxy.log`（单文件超过 8MB 自动轮转 `.1`）。
+默认写入 `%APPDATA%\Antigravity\logs\regionfix-proxy.log`（单文件超过 8MB 自动轮转 `.1`）。日志异步写入，不阻塞 Electron 主进程。
 
-- `dir=req` / `dir=res`：请求行、状态码、字节数、解压后的正文预览
-- `dir=rewrite`：发生改写时记录改写前后的大小与结果
-- `dir=upstream-error` / `res-error`：网络异常
+- 默认：只记录请求/响应元数据（方法、去掉查询串的路径、状态码、字节数、耗时），不记录请求头和正文。
+- `AGY_REGIONFIX_LOG_BODY=1`：额外记录截断后的请求/改写正文预览；正文可能含敏感数据，仅在排查问题时开启。
+- `dir=rewrite`：发生改写时记录改写前后的大小与结果。
+- `dir=rewrite-limit` / `dir=upstream-error` / `dir=upstream-timeout` / `dir=res-error`：明确记录失败。
 
-`authorization`、`cookie`、`token` 一类请求头一律打码后再写入。
+默认模式不记录任何请求头；开启正文日志时也只附加正文预览。
 
 ---
 
@@ -146,13 +148,13 @@ node patch-antigravity.js --rollback
 先 `--verify` 看「改写策略」是否为 `v1`；再试 `--rewrite=v2` 重打。仍然不行说明该版本把判定搬到了别处（例如服务端签名或另一个 RPC），需要重新抓 `regionfix-proxy.log` 分析。
 
 **Q：打完补丁启动白屏 / 崩溃？**
-先 `--rollback` 还原，再把日志发出来。脚本每次只会原子替换 `app.asar`，失败会留着原版。
+先 `--rollback` 还原，再把日志发出来。脚本通过带事务日志的替换流程更新 `app.asar`，失败会恢复原版。
 
 **Q：提示端口 28888 被占用？**
-还有 Antigravity 或上一次的 `language_server.exe` 在跑。全部结束后重试；代理自身遇到端口占用只记录日志、不会让客户端崩掉。
+还有 Antigravity 或上一次的 `language_server.exe` 在跑。全部结束后重试；代理自身遇到端口占用只记录日志、不会让客户端崩掉。默认只监听 28888（`--endpoints=ccpa`）；`--endpoints=both` 才会同时监听 28889。
 
 **Q：客户端升级后失效了？**
-升级会换掉 `app.asar`，补丁随之消失。重新执行一次 `node patch-antigravity.js` 即可（脚本按版本隔离备份，不会拿旧版本备份覆盖新版本）。
+升级会换掉 `app.asar`，补丁随之消失。重新执行一次 `node patch-antigravity.js` 即可（备份绑定客户端版本与 SHA-256 清单，旧备份会另存，不会拿旧版本覆盖新版本）。
 
 **Q：会动我的账号或额度吗？**
 不会。脚本只改客户端本地文件；登录、配额、订阅仍由 Google 服务端决定。本脚本不解决「账号本身没有可用额度」的问题。
@@ -179,6 +181,7 @@ LICENSE                MIT 许可证
 - 不解除任何服务端配额；免费档额度耗尽、账号无订阅权限等情况本脚本无能为力。
 - `--endpoints=both` 未做端到端验证，默认不用。
 - 客户端每次自动更新都会覆盖补丁，需要重跑。
+- 代理只改写 `loadCodeAssist` 的 HTTP 200 JSON 响应，不注入页面钩子，不修改认证/用户字段。
 
 ## 9. 许可证
 
@@ -195,10 +198,11 @@ MIT，见 [LICENSE](LICENSE)。
 | 目标平台 | Windows / macOS / Linux | Windows（其他平台未验证，不声称支持） |
 | Antigravity 2.40.0 | 未适配（asar 多出根级 `icon.ico`，重打包会丢未打包标记） | 已适配并实机验证 |
 | 重打包自检 | 无 | 断言未打包条目数、端点、注入点必须与原版一致，不一致就中止并保留原 `app.asar` |
-| 备份策略 | 单个 `app.asar.bak` | 按客户端版本隔离，不拿旧版备份覆盖新版 |
-| 体检 | 无 | `--verify` 打印端点、注入状态、策略、备份、进程状态 |
+| 备份策略 | 单个 `app.asar.bak` | 绑定客户端版本与 SHA-256 清单；损坏或不匹配的备份会阻止打补丁/回滚 |
+| 体检 | 无 | `--verify` 打印端点、注入状态、策略、备份、补丁状态、进程状态 |
 | 改写策略 | 固定一套 | `--rewrite=v1/v2/off`，`v1` 默认 |
-| 取证日志 | 无 | `dir=req/res/rewrite` 结构化日志，敏感请求头打码 |
+| 事务安全 | 原地覆盖 | 隔离暂存、事务日志提交、未完成事务自动恢复 |
+| 取证日志 | 无 | 默认只记元数据；正文预览需 `AGY_REGIONFIX_LOG_BODY=1` |
 | 失效时定位 | 只能看界面 | 日志能区分「HTTP 状态变了」「判定搬到别的 RPC」「客户端没走代理」 |
 
 一句话：**上游是能跑通的 PoC，这一版把「跑不通时怎么判断」和「换版本后怎么不出错」补上了。**
